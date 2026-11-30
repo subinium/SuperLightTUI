@@ -110,7 +110,7 @@ fn reply_prefix(bytes: &[u8]) -> bool {
         b"\x1b]52;",
         b"\x1b_Gi=31",
         b"\x1bP1+r5463",
-        b"\x1bP0+r5463",
+        b"\x1bP0+r",
     ]
     .iter()
     .any(|prefix| bytes.starts_with(prefix))
@@ -164,9 +164,9 @@ fn is_reply(bytes: &[u8]) -> bool {
                 .strip_prefix("\x1b_G")
                 .and_then(|body| body.split_once(';'))
                 .is_some_and(|(parameters, _)| parameters.split(',').any(|part| part == "i=31"))
-            || body
-                .strip_prefix("\x1bP")
-                .is_some_and(|body| body.starts_with("1+r5463") || body.starts_with("0+r5463"))
+            || body.strip_prefix("\x1bP").is_some_and(|body| {
+                body == "0+r" || body.starts_with("1+r5463") || body.starts_with("0+r5463")
+            })
     })
 }
 
@@ -745,6 +745,22 @@ mod tests {
         ] {
             assert_eq!(split(bytes), (Vec::new(), bytes.to_vec()));
         }
+    }
+
+    #[test]
+    fn xtgettcap_failure_without_capname_is_a_reply() {
+        let bytes = b"\x1bP0+r\x1b\\";
+        assert_eq!(split(bytes), (bytes.to_vec(), Vec::new()));
+        let mut replay = Replay {
+            bytes: bytes.to_vec(),
+            events: VecDeque::new(),
+            native_owned: false,
+        };
+        replay.decode(false);
+        assert!(replay.events.is_empty());
+        replay.bytes = b"\x1bP0+r".to_vec();
+        replay.decode(true);
+        assert!(replay.events.is_empty());
     }
 
     #[test]
