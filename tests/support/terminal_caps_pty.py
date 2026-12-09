@@ -48,6 +48,8 @@ env["SLT_CAPS_TEST_CASE"] = case
 if case in ("truecolor", "no_truecolor"):
     # Identified host (queries allowed) with no truecolor identity.
     env.update(TERM="xterm-256color", TERM_PROGRAM="Apple_Terminal")
+elif case == "vte_tc_failure":
+    env.update(TERM="xterm-256color", VTE_VERSION="8000")
 elif case.startswith("meta"):
     env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty")
     if case == "meta_dumb":
@@ -99,6 +101,8 @@ try:
         if not answered_tc and TC_QUERY in data:
             if case == "truecolor":
                 os.write(master, b"\x1bP1+r5463\x1b\\")
+            elif case == "vte_tc_failure":
+                os.write(master, b"\x1bP0+r\x1b\\")
             answered_tc = True
         while case == "width_probe" and cprs < data.count(CPR_QUERY):
             advance = WIDTH_ADVANCES[cprs] if cprs < len(WIDTH_ADVANCES) else 1
@@ -123,6 +127,8 @@ try:
         assert b"\x1b[38;2;1;2;3m" in out, out
     elif case == "no_truecolor":
         assert b"\x1b[38;2;" not in out and b"\x1b[38;5;" in out, out
+    elif case == "vte_tc_failure":
+        assert answered_tc, "the startup Tc probe was never sent"
     elif case == "meta":
         assert out.count(b"\x1b]2;caps: idle\x07") == 1, out
         assert out.count(b"\x1b[22;2t") == 1 and out.count(b"\x1b[23;2t") == 1, out

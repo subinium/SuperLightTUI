@@ -113,7 +113,9 @@ fn reply_prefix(bytes: &[u8]) -> bool {
         b"\x1bP0+r",
     ]
     .iter()
-    .any(|prefix| bytes.starts_with(prefix))
+    // Retain an identifiable fragment such as DCS 0 + while waiting for the
+    // rest of the reply. Shorter escape sequences can still be keyboard input.
+    .any(|prefix| bytes.starts_with(prefix) || (bytes.len() >= 4 && prefix.starts_with(bytes)))
 }
 
 fn is_reply(bytes: &[u8]) -> bool {
