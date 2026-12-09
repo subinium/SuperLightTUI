@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "crates/slt-wasm"]
-default-members = [".", "crates/slt-wasm"]
+default-members = ["."]
 # Standalone comparison benchmark with its own lockfile (issue #482).
 exclude = ["bench/ratatui-compare"]
 
@@ -84,8 +84,8 @@ crossterm = { version = "0.29", default-features = false, features = ["bracketed
 unicode-width = "0.2"
 unicode-segmentation = "1"
 smallvec = "1"
-tokio = { version = "1", features = ["rt", "sync", "macros", "time"], optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
+tokio = { version = "1.53.3", features = ["rt", "sync", "macros", "time"], optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
 toml = { version = "1.1", optional = true }
 notify = { version = "8.2", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
@@ -125,11 +125,11 @@ ratatui-core = { version = "0.1.2", optional = true, default-features = false, f
 # non-unix builds (Windows/WASM) never pull it.
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.3", optional = true }
-rustix = { version = "1", features = ["fs", "stdio", "termios"], optional = true }
+rustix = { version = "1.1.6", features = ["fs", "stdio", "termios"], optional = true }
 mio = { version = "1", features = ["os-poll", "os-ext"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["pty", "termios"] }
+rustix = { version = "1.1.6", features = ["pty", "termios"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-time = "1.1"
@@ -138,7 +138,7 @@ web-time = "1.1"
 criterion = { version = "0.8", features = ["html_reports"] }
 insta = "1"
 proptest = "1"
-serde_json = "1"
+serde_json = "1.0.157"
 # Stock ratatui widgets (`Paragraph`, `Block`, …) for the `ratatui` bridge
 # tests and `examples/ratatui_bridge.rs`. Dev-only: never in the normal tree.
 ratatui-widgets = { version = "0.3.2", default-features = false }
