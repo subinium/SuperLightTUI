@@ -1,5 +1,5 @@
 //! Terminal capability negotiation through a real PTY (issues #447, #448,
-//! #449, #468).
+//! #449, #468, #501).
 //!
 //! Spawns this test binary as a PTY child under `tests/support/terminal_caps_pty.py`,
 //! which plays the terminal: it answers (or ignores) the startup probe and
@@ -7,7 +7,7 @@
 
 #![cfg(all(unix, feature = "crossterm"))]
 
-use slt::{Color, CursorShape, Progress, RunConfig};
+use slt::{Color, CursorShape, KeyCode, Progress, RunConfig};
 use std::time::Duration;
 
 /// Frames rendered before the child quits.
@@ -40,6 +40,12 @@ fn terminal_caps_pty_child() {
     slt::run_with(config, |ui| {
         frame += 1;
         ui.text("CAPS").fg(Color::Rgb(1, 2, 3));
+        if case == "vte_tc_failure" {
+            assert!(
+                !ui.key_code(KeyCode::Esc),
+                "VTE probe reply reached app input"
+            );
+        }
         if matches!(case.as_str(), "meta" | "meta_dumb") {
             ui.set_title("caps: idle");
             ui.set_progress(Some(Progress::Normal(0.5)));
@@ -87,6 +93,11 @@ fn issue_448_push_follows_kitty_keyboard_reply() {
 fn issue_447_probe_confirmed_truecolor_drives_depth() {
     verify("truecolor");
     verify("no_truecolor");
+}
+
+#[test]
+fn issue_501_vte_probe_failure_keeps_app_running() {
+    verify("vte_tc_failure");
 }
 
 #[test]

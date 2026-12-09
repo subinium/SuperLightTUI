@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-09
+
+### Fixed
+
+- Handle VTE's bare XTGETTCAP failure reply as a terminal response. Apps
+  with an Escape quit binding stay open at startup in Ptyxis and GNOME
+  Terminal (#502, closes #501).
+- Preserve recognized probe replies across read boundaries and test that
+  regular keyboard input still reaches the application.
+- Restore Rust 1.100 Clippy checks in the games demo and canvas tour.
+- Refresh dependency floors and lockfiles for current RustSec advisories.
+- Verify the native crate in the release smoke test (#498).
+
 ## [0.26.0] - 2026-10-18
 
 ### Highlights

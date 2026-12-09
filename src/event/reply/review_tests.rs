@@ -166,3 +166,73 @@ fn review_pty_child() {
     crossterm::terminal::disable_raw_mode().unwrap();
     marker("PASSED");
 }
+
+#[test]
+fn probe_replies_preserve_interleaved_keys_at_every_split() {
+    let replies: &[&[u8]] = &[
+        b"\x1b[?62;4c",    // Primary device attributes
+        b"\x1b[>41;1;0c",  // Secondary device attributes
+        b"\x1b[?1u",       // Kitty keyboard
+        b"\x1b[?2026;1$y", // Synchronized output
+        b"\x1b[6;16;8t",   // Cell size
+        b"\x1b[2;3R",      // Cursor position
+        b"\x1b]11;rgb:0000/0000/0000\x07",
+        b"\x1b]52;c;SGk=\x1b\\",
+        b"\x1b_Gi=31;OK\x1b\\",
+        b"\x1bP0+r\x1b\\",
+        b"\x1bP0+r5463\x1b\\",
+        b"\x1bP1+r5463=\x1b\\",
+    ];
+    for &reply in replies {
+        for split in 0..=reply.len() {
+            let mut replay = Replay::default();
+            let mut first = vec![b'a'];
+            first.extend_from_slice(&reply[..split]);
+            let mut second = reply[split..].to_vec();
+            second.push(b'b');
+            let mut received = replay.demultiplex(&first);
+            received.extend(replay.demultiplex(&second));
+            assert_eq!(received, reply, "reply {reply:?}, split {split}");
+            assert_eq!(
+                replay.events,
+                VecDeque::from([
+                    key(KeyCode::Char('a'), KeyModifiers::NONE),
+                    key(KeyCode::Char('b'), KeyModifiers::NONE),
+                ]),
+                "reply {reply:?}, split {split}"
+            );
+            assert!(replay.bytes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn recognizable_dcs_fragments_survive_an_expired_poll() {
+    for reply in [
+        b"\x1bP0+r\x1b\\".as_slice(),
+        b"\x1bP0+r5463\x1b\\",
+        b"\x1bP1+r5463=\x1b\\",
+    ] {
+        for split in 4..reply.len() {
+            let mut replay = Replay {
+                bytes: reply[..split].to_vec(),
+                ..Replay::default()
+            };
+            replay.decode(true);
+            assert_eq!(
+                replay.bytes,
+                reply[..split],
+                "reply {reply:?}, split {split}"
+            );
+            assert!(replay.events.is_empty(), "reply {reply:?}, split {split}");
+            assert_eq!(replay.demultiplex(&reply[split..]), reply);
+            replay.bytes.push(0x1b);
+            replay.decode(true);
+            assert_eq!(
+                replay.events,
+                VecDeque::from([key(KeyCode::Esc, KeyModifiers::NONE)])
+            );
+            assert!(replay.bytes.is_empty());
+        }
+    }
+}
