@@ -190,8 +190,8 @@ runnable example. Examples must compile (`cargo doc --no-deps`).
 they read. If `register_focusable_named`'s docstring doesn't show the
 exact pattern (register first, render widget after), the AI won't infer it.
 
-**Apply when**: any new `pub fn`, `pub struct`, `pub enum`. Missing
-rustdoc is a clippy warning (`-W missing_docs`).
+**Apply when**: any new `pub fn`, `pub struct`, `pub enum`. The Rust
+`missing_docs` lint checks for missing public documentation.
 
 **Anti-pattern**: `#[allow(missing_docs)]` on a public type. Either it's
 internal (make it `pub(crate)`) or it deserves a docstring.
@@ -484,8 +484,8 @@ tree and public API surface, not stripped binary size or build speed.
   `clippy::unwrap_in_result`.
 - `dbg!()`, `println!()`, `eprintln!()` are forbidden in library code —
   enforced by clippy lints.
-- `missing_docs` tracked via CI (non-blocking) — all new public API
-  items should have doc comments.
+- The all-target Clippy job denies warnings, including the crate's
+  `missing_docs` lint for public APIs.
 
 (Operationalizes [P6 — Visible Failure Modes](#p6--visible-failure-modes)
 and [P7 — AI-Readable Documentation](#p7--ai-readable-documentation).)

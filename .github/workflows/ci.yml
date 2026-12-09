@@ -10,15 +10,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Check (stable)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-features
-
   check-msrv:
     name: Check (MSRV 1.88)
     runs-on: ubuntu-latest
@@ -34,7 +25,6 @@ jobs:
       # Every optional dependency (incl. all `syntax-*` tree-sitter crates)
       # must build on the declared MSRV; tree-sitter-highlight is pinned to
       # 0.26 because 0.27 requires Rust 1.90 (#475).
-      - run: cargo check -p superlighttui --all-features
       - run: cargo clippy -p superlighttui --all-features -- -D warnings
 
   test:
@@ -54,15 +44,6 @@ jobs:
       - run: cargo build --manifest-path tests/fixtures/runtime_abort/Cargo.toml --target-dir target/runtime-abort
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_boundary
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_background
-
-  examples:
-    name: Examples
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --examples --all-features
 
   api-audit:
     name: API Audit
@@ -102,9 +83,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-features -- -D warnings
-      # Unit-test modules, integration tests, examples and benches too
-      # (clippy.toml: allow-unwrap-in-tests / allow-print-in-tests).
+      # Type-check the library, tests, examples, and benches in one pass.
       - run: cargo clippy --all-features --all-targets -- -D warnings
 
   fmt:
@@ -116,16 +95,6 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt -- --check
-
-  docs:
-    name: Doc Coverage
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: RUSTFLAGS="-Wmissing_docs" cargo check --all-features 2>&1 | grep -c "missing documentation" || echo "0 missing docs"
 
   semver:
     name: Semver Check
@@ -149,15 +118,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: crate-ci/typos@master
 
-  check-no-default:
-    name: Check (no-default-features)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p superlighttui --no-default-features
-
   feature-check:
     name: Feature Combinations
     runs-on: ubuntu-latest
@@ -165,7 +125,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
-      - name: Check each feature independently
+      - name: Check the no-default build and each feature independently
         run: cargo hack check -p superlighttui --each-feature --no-dev-deps
 
   deny:
@@ -173,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        checks: [advisories, bans, licenses, sources]
+        checks: [advisories, 'bans licenses sources']
     continue-on-error: ${{ matrix.checks == 'advisories' }}
     steps:
       - uses: actions/checkout@v7
@@ -548,12 +508,13 @@ jobs:
           name: terminal-smoke-xterm
           path: ${{ runner.temp }}/slt-xterm/
 
-  # VHS gallery gate (issue #274). Renders every `.tape` in the repo through
+  # VHS gallery on main (issue #274). Renders every `.tape` in the repo through
   # VHS and asserts each produces its declared `Output` asset at a non-trivial
   # byte size. Generated assets are uploaded as a workflow artifact for visual
   # diff review; they are NOT auto-committed (binary churn + non-determinism).
   gallery:
     name: VHS Gallery
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Advisory: VHS rendering needs a virtual TTY + ttyd + ffmpeg and runs the
     # release examples headlessly, which is inherently finicky in CI. The hard
