@@ -636,12 +636,18 @@ impl MinesweeperGame {
                     continue;
                 }
                 let mut count = 0_u8;
-                for ny in y.saturating_sub(1)..=((y + 1).min(MINE_H - 1)) {
-                    for nx in x.saturating_sub(1)..=((x + 1).min(MINE_W - 1)) {
+                for (ny, row) in self
+                    .board
+                    .iter()
+                    .enumerate()
+                    .take(y + 2)
+                    .skip(y.saturating_sub(1))
+                {
+                    for (nx, cell) in row.iter().enumerate().take(x + 2).skip(x.saturating_sub(1)) {
                         if nx == x && ny == y {
                             continue;
                         }
-                        if self.board[ny][nx].mine {
+                        if cell.mine {
                             count = count.saturating_add(1);
                         }
                     }
@@ -695,12 +701,23 @@ impl MinesweeperGame {
                 continue;
             }
 
-            for ny in cy.saturating_sub(1)..=((cy + 1).min(MINE_H - 1)) {
-                for nx in cx.saturating_sub(1)..=((cx + 1).min(MINE_W - 1)) {
+            for (ny, row) in self
+                .board
+                .iter()
+                .enumerate()
+                .take(cy + 2)
+                .skip(cy.saturating_sub(1))
+            {
+                for (nx, cell) in row
+                    .iter()
+                    .enumerate()
+                    .take(cx + 2)
+                    .skip(cx.saturating_sub(1))
+                {
                     if nx == cx && ny == cy {
                         continue;
                     }
-                    if !self.board[ny][nx].revealed && !self.board[ny][nx].mine {
+                    if !cell.revealed && !cell.mine {
                         queue.push_back((nx, ny));
                     }
                 }
@@ -719,36 +736,27 @@ impl MinesweeperGame {
     }
 
     fn reveal_all_mines(&mut self) {
-        for y in 0..MINE_H {
-            for x in 0..MINE_W {
-                if self.board[y][x].mine {
-                    self.board[y][x].revealed = true;
-                }
+        for cell in self.board.iter_mut().flatten() {
+            if cell.mine {
+                cell.revealed = true;
             }
         }
     }
 
     fn check_win(&mut self) {
-        for y in 0..MINE_H {
-            for x in 0..MINE_W {
-                if !self.board[y][x].mine && !self.board[y][x].revealed {
-                    return;
-                }
-            }
-        }
-        self.won = true;
+        self.won |= self
+            .board
+            .iter()
+            .flatten()
+            .all(|cell| cell.mine || cell.revealed);
     }
 
     fn flags_count(&self) -> usize {
-        let mut n = 0;
-        for y in 0..MINE_H {
-            for x in 0..MINE_W {
-                if self.board[y][x].flagged {
-                    n += 1;
-                }
-            }
-        }
-        n
+        self.board
+            .iter()
+            .flatten()
+            .filter(|cell| cell.flagged)
+            .count()
     }
 
     fn mines_remaining(&self) -> i32 {
