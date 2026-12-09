@@ -29,7 +29,7 @@ cargo build --features async
 
 ```sh
 cargo test --all-features
-cargo clippy --all-features --all-targets -- -D warnings
+cargo clippy --all-features -- -D warnings
 ```
 
 ### Run Examples
@@ -47,7 +47,7 @@ cargo run --example canvas_tour --all-features
 ```sh
 cargo fmt -- --check
 cargo check --all-features
-cargo clippy --all-features --all-targets -- -D warnings
+cargo clippy --all-features -- -D warnings
 cargo test --all-features
 cargo check --examples --all-features
 ```

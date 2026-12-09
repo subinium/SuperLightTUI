@@ -131,19 +131,22 @@ cargo deny check
 | Job | Command | Blocks merge? |
 |-----|---------|---------------|
 | Format | `cargo fmt -- --check` | Yes |
+| Check (stable) | `cargo check --all-features` | Yes |
 | Check (MSRV 1.88) | `cargo check --features async,serde` (toolchain 1.88) | Yes |
-| Clippy | `cargo clippy -p superlighttui --all-features --all-targets -- -D warnings` (also checks examples and benches) | Yes |
+| Clippy | `cargo clippy --all-features -- -D warnings` + `cargo clippy --all-features --all-targets -- -D warnings` | Yes |
 | Test | `cargo test --all-features` | Yes |
 | Typos | `typos` | Yes |
 | API Audit | `bash scripts/api_audit.sh --strict` + `python3 scripts/check_doc_examples.py` | Yes |
+| Check (no-default) | `cargo check -p superlighttui --no-default-features` | Yes |
 | Check (WASM) | `cargo check -p slt-wasm --target wasm32-unknown-unknown` | No (removed from CI while WASM is deferred; run locally before touching `crates/slt-wasm`) |
-| Feature Combinations | `cargo hack check --each-feature --no-dev-deps` (includes no default features) | Yes |
+| Feature Combinations | `cargo hack check --each-feature --no-dev-deps` | Yes |
 | Audit | `cargo audit` | Yes |
-| Deny Check | `cargo deny check` | Yes |
+| Deny Check | `cargo deny check {advisories,bans,licenses,sources}` | Yes (advisories soft) |
+| Doc Coverage | `RUSTFLAGS="-Wmissing_docs" cargo check` | No (soft) |
 | Semver Check | `cargo-semver-checks` | No (soft) |
 
 ### Pre-PR Additional Gate
-When the pushed branch runs CI before a PR exists, wait for it to pass before opening the PR:
+Before creating a PR, wait for CI to pass on the pushed branch:
 ```bash
 gh run list --branch $(git branch --show-current) --limit 1
 # Must show "completed success" before merging

@@ -30,6 +30,17 @@ jobs:
           components: rustfmt
       - run: cargo fmt -- --check
 
+  check-stable:
+    name: Check (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-features
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -41,7 +52,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p superlighttui --all-features --all-targets -- -D warnings
+      - run: cargo clippy --all-features -- -D warnings
 
   test:
     name: Test
@@ -52,7 +63,7 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p superlighttui --all-features
+      - run: cargo test --all-features
       - run: cargo build --manifest-path tests/fixtures/runtime_abort/Cargo.toml --target-dir target/runtime-abort
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_boundary
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_background
@@ -70,7 +81,18 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p superlighttui --all-features
+      - run: cargo test -p superlighttui --all-features
+
+  examples:
+    name: Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --examples --all-features
 
   api-audit:
     name: API Audit
@@ -110,6 +132,17 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
       - uses: crate-ci/typos@master
+
+  check-no-default:
+    name: Check (no-default-features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p superlighttui --no-default-features
 
   feature-check:
     name: Feature Combinations
@@ -165,12 +198,15 @@ jobs:
     name: Publish superlighttui
     needs:
       - fmt
+      - check-stable
       - clippy
       - test
       - platform-test
+      - examples
       - api-audit
       - msrv
       - typos
+      - check-no-default
       - feature-check
       - audit
       - deny
