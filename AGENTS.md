@@ -131,19 +131,17 @@ cargo deny check
 | Job | Command | Blocks merge? |
 |-----|---------|---------------|
 | Format | `cargo fmt -- --check` | Yes |
-| Check (stable) | `cargo check --all-features` | Yes |
 | Check (MSRV 1.88) | `cargo check --features async,serde` (toolchain 1.88) | Yes |
-| Clippy | `cargo clippy --all-features -- -D warnings` + `cargo clippy --all-features --all-targets -- -D warnings` | Yes |
+| Clippy | `cargo clippy --all-features --all-targets -- -D warnings` (includes examples, benches, and `missing_docs`) | Yes |
 | Test | `cargo test --all-features` | Yes |
 | Typos | `typos` | Yes |
 | API Audit | `bash scripts/api_audit.sh --strict` + `python3 scripts/check_doc_examples.py` | Yes |
-| Check (no-default) | `cargo check -p superlighttui --no-default-features` | Yes |
 | Check (WASM) | `cargo check -p slt-wasm --target wasm32-unknown-unknown` | No (removed from CI while WASM is deferred; run locally before touching `crates/slt-wasm`) |
-| Feature Combinations | `cargo hack check --each-feature --no-dev-deps` | Yes |
+| Feature Combinations | `cargo hack check --each-feature --no-dev-deps` (includes the no-default build) | Yes |
 | Audit | `cargo audit` | Yes |
-| Deny Check | `cargo deny check {advisories,bans,licenses,sources}` | Yes (advisories soft) |
-| Doc Coverage | `RUSTFLAGS="-Wmissing_docs" cargo check` | No (soft) |
+| Deny Check | `cargo deny check bans licenses sources` and `cargo deny check advisories` | Yes (advisories soft) |
 | Semver Check | `cargo-semver-checks` | No (soft) |
+| VHS Gallery | Render and upload gallery artifacts on pushes to `main` | No (soft) |
 
 ### Pre-PR Additional Gate
 Before creating a PR, wait for CI to pass on the pushed branch:
@@ -381,7 +379,7 @@ docs/
 - TestBackend for headless rendering: `TestBackend::new(w, h).render(|ui| { ... })`
 - `tb.assert_contains("text")` for content verification
 - draw_raw tests must verify clipping, constraints, and multi-region rendering
-- VHS gallery job green in CI (regenerates the demo gallery from the `.tape` files; replaces the old manual tmux step)
+- The `gallery_manifest` test checks README and tape parity in CI. VHS regenerates the demo gallery from the `.tape` files on pushes to `main`.
 
 ## Key Patterns
 - `ContainerBuilder::draw()` requires `'static` closure (deferred execution)
