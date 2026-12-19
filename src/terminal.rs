@@ -758,8 +758,13 @@ impl InlineTerminal {
             }
             self.reserved = true;
 
-            let (_, rows) = terminal::size()?;
-            self.viewport_rows = rows;
+            // A harness terminal has no real terminal to ask; it keeps the
+            // viewport it was built with.
+            if !self.session.harness {
+                let (_, rows) = terminal::size()?;
+                self.viewport_rows = rows;
+            }
+            let rows = self.viewport_rows;
             self.start_row = self
                 .anchor_row
                 .min(rows.saturating_sub(sat_u16(self.height)));

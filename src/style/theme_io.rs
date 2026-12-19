@@ -712,11 +712,18 @@ mod watch_tests {
     }
 
     /// The watcher keeps the auto traits it had in 0.27.0; the error fields
-    /// added for `last_error` must not take any away.
+    /// added for `last_error` must not take any away. The unwind-safety
+    /// traits depend on the platform's file watcher: the macOS (FSEvents)
+    /// backend never had them, so they are checked where it did.
     #[test]
     fn watcher_keeps_its_auto_traits() {
-        fn assert_traits<T: Send + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        fn assert_traits<T: Send + Unpin>() {}
         assert_traits::<ThemeWatcher>();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+            assert_unwind_safe::<ThemeWatcher>();
+        }
     }
 
     /// Spin on poll() until `done` holds or the deadline elapses.
