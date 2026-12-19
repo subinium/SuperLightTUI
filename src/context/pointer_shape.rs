@@ -18,6 +18,7 @@ use super::*;
 /// Shapes follow the hovered slot, so they need
 /// [`MouseMode::Hover`](crate::MouseMode::Hover) to track plain pointer moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PointerShape {
     /// The terminal's default pointer.
     Default,

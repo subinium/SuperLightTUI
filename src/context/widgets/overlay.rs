@@ -127,6 +127,7 @@ pub type ModalOptions = ModalOpts;
 /// # });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Anchor {
     /// Top-left corner.
     TopLeft,
@@ -597,9 +598,12 @@ impl Context {
     /// button. Hover needs [`MouseMode::Hover`](crate::MouseMode::Hover).
     ///
     /// Call this right after a widget or container response:
-    /// ```ignore
+    /// ```
+    /// # fn save() {}
+    /// # slt::TestBackend::new(40, 4).render(|ui| {
     /// if ui.button("Save").clicked { save(); }
     /// ui.tooltip("Save the current document to disk");
+    /// # });
     /// ```
     pub fn tooltip(&mut self, text: impl Into<String>) {
         let tooltip_text = text.into();
@@ -643,8 +647,15 @@ impl Context {
                 .map(|l| crate::width::unicode_width(l.as_str()) as u32)
                 .max()
                 .unwrap_or(0);
-            let box_w = content_w.saturating_add(4).min(area_w);
-            let box_h = (tooltip.lines.len() as u32).saturating_add(4).min(area_h);
+            // Border (1 + 1) plus the themed padding on both sides. The
+            // density presets change `spacing.xs()`, so a fixed `+ 4` clipped
+            // the text under `Theme::comfortable()` / `Theme::spacious()`.
+            let pad = self.theme.spacing.xs();
+            let chrome = pad.saturating_mul(2).saturating_add(2);
+            let box_w = content_w.saturating_add(chrome).min(area_w);
+            let box_h = (tooltip.lines.len() as u32)
+                .saturating_add(chrome)
+                .min(area_h);
 
             let tooltip_x = tooltip.anchor_rect.x.min(area_w.saturating_sub(box_w));
             let below_y = tooltip.anchor_rect.bottom();
@@ -655,7 +666,6 @@ impl Context {
             };
 
             let lines = tooltip.lines;
-            let pad = self.theme.spacing.xs();
             let _ = self.overlay(|ui| {
                 let _ = ui.container().w(area_w).h(area_h).col(|ui| {
                     let _ = ui

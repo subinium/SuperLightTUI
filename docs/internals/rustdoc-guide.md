@@ -348,7 +348,13 @@ This docstring:
 
 In v0.23:
 - `#![deny(missing_docs)]` enabled at the crate root for `pub` items.
-- `cargo doc --no-deps` runs in CI; broken intra-doc links fail.
+- `cargo doc --no-deps` runs in CI with `RUSTDOCFLAGS="-D warnings"` (the
+  `Docs` job); broken intra-doc links fail. The same job builds once more on
+  nightly with `--cfg docsrs`, as docs.rs does; that leg is advisory.
+- A module documented in its own file with `//!` gets no `///` on its
+  `pub mod` line in `lib.rs`. rustdoc merges the two and resolves the links
+  of both in the parent scope, which reported redundant-link warnings with no
+  source location.
 - `cargo test --doc` runs; broken examples fail.
 - `scripts/api_audit.sh --strict` blocks CI on public rustdoc and API-shape
   regressions; parser fixtures cover multiline attributes.

@@ -298,15 +298,22 @@ All fields are private.
 
 - `StaticOutput::new() -> Self`
 - `StaticOutput::default() -> Self`
+- `StaticOutput::new().with_history_limit(limit: usize) -> Self`
 
 ### Methods
 
 | Signature | Description |
 |-----------|-------------|
 | `println(&mut self, line: impl Into<String>)` | Append one line. |
-| `lines(&self) -> &[String]` | All accumulated lines. |
+| `lines(&self) -> &[String]` | The retained lines, oldest first. |
 | `drain_new(&mut self) -> Vec<String>` | Drain lines added since the previous drain. |
 | `clear(&mut self)` | Remove every line. |
+| `set_history_limit(&mut self, limit: Option<usize>)` | Keep at most `limit` lines in `lines()`; `None` keeps all. |
+| `history_limit(&self) -> Option<usize>` | The current limit. |
+
+Without a limit every line stays in memory for the life of the value, which
+is what `lines()` promises. A process that prints for hours should set one:
+lines already written to the terminal stay in its scrollback either way.
 
 ### Minimal example
 
@@ -508,7 +515,7 @@ Sortable, filterable, paginated table.
 | Field | Type | Purpose |
 |-------|------|---------|
 | `selected` | `usize` | **Deprecated in 0.26.** Focused row as a **view index** (after filter + sort). Use `selected_index()`, `selected_view_index()`, `set_selected_index()`. |
-| `multi_selected` | `HashSet<usize>` | Multi-selected rows, as view indices. |
+| `multi_selected` | `HashSet<usize>` | Multi-selected rows, as view indices. Sorting, filtering and row edits remap them so they keep pointing at the same data rows; a row filtered out of the view loses its selection. |
 | `sort_column` | `Option<usize>` | Active sort column. |
 | `sort_ascending` | `bool` | Sort direction. |
 | `page` | `usize` | Current page (0-based). |
@@ -1274,7 +1281,7 @@ Date picker.
 |-------|------|---------|
 | `year` | `i32` | Displayed year. |
 | `month` | `u32` | Displayed month (1–12). |
-| `selected_day` | `Option<u32>` | Currently selected day. |
+| `selected_day` | `Option<u32>` | Day number of the selected date. The month it belongs to comes from `selected_date()`, which stays put while the view pages to other months. |
 
 ### Constructors
 
@@ -1290,8 +1297,10 @@ Date picker.
 | `with_time(&mut self) -> &mut Self` | Enable time selection. |
 | `mode(&self) -> CalendarSelect` | Read the active selection mode. |
 | `selected_date(&self) -> Option<(i32, u32, u32)>` | Returns `(year, month, day)` when a day is selected. |
+| `set_selected_date(&mut self, year: i32, month: u32, day: u32) -> bool` | Select a date in any month; `false` for a date that does not exist. |
 | `selected_range(&self) -> Option<(CalDate, CalDate)>` | Read the normalized selected range. |
 | `selected_time(&self) -> Option<(u8, u8)>` | Read the selected hour and minute. |
+| `set_time(&mut self, hour: u8, minute: u8) -> &mut Self` | Set the time shown and returned (clamped to 23:59). The widget has no key bindings for the time; the app sets it. |
 | `prev_month(&mut self)` | Move view back one month. |
 | `next_month(&mut self)` | Move view forward one month. |
 

@@ -177,8 +177,8 @@ pub(crate) fn schedule_wake(state: &mut FrameState, requested: Option<Instant>, 
     // Tick-driven state: expiry is counted in rendered frames, so keep
     // rendering at the tick rate while it is active.
     if !state.diagnostics.notification_queue.is_empty()
-        || !state.chord_states.pending.is_empty()
-        || state.pointer.selection_autoscroll.is_some()
+        || !state.chord_states.armed.is_empty()
+        || selection_autoscroll_can_move(state)
     {
         at(now);
     }
@@ -189,12 +189,7 @@ pub(crate) fn schedule_wake(state: &mut FrameState, requested: Option<Instant>, 
     }
 
     // Wall-clock scheduler timers: wake at the next deadline.
-    for slot in state
-        .scheduler
-        .named
-        .values()
-        .chain(state.scheduler.keyed.values())
-    {
+    for slot in state.scheduler.named.values() {
         if let Some(deadline) = scheduler_deadline(slot) {
             at(deadline);
         }
@@ -221,6 +216,32 @@ pub(crate) fn schedule_wake(state: &mut FrameState, requested: Option<Instant>, 
 
     state.idle.next_tick = next_tick;
     state.idle.deadline = deadline;
+}
+
+/// Whether the pending selection auto-scroll can still move its region.
+///
+/// A selection drag held past a region edge asks for one scroll step per
+/// frame for as long as the button stays down. Once the region has reached
+/// its limit in that direction the next frame would be identical, so it is
+/// not worth a wake: moving the pointer or releasing the button is input and
+/// renders on its own.
+fn selection_autoscroll_can_move(state: &FrameState) -> bool {
+    let Some((region, direction)) = state.pointer.selection_autoscroll else {
+        return false;
+    };
+    let geometry = &state.layout_feedback.geometry;
+    let scroll = geometry
+        .scroll_by_id
+        .get(&region)
+        .and_then(|&index| geometry.scrolls.get(index));
+    match scroll {
+        // The step is only applied to a vertical binding.
+        Some(scroll) if scroll.horizontal => false,
+        Some(scroll) if direction < 0 => scroll.offset > 0,
+        Some(scroll) => scroll.offset < scroll.max_offset(),
+        // Not laid out this frame: the next frame drops the request itself.
+        None => true,
+    }
 }
 
 fn scheduler_deadline(slot: &crate::widgets::SchedulerSlot) -> Option<Instant> {
@@ -411,6 +432,144 @@ mod tests {
         assert!(should_render(&mut state, &config, size, idle, later));
         // A resized terminal renders even without an event.
         assert!(should_render(&mut state, &config, (41, 5), idle, now));
+    }
+
+    /// With no area nothing can render, so nothing that is "due" may shorten
+    /// the input wait: the loop would poll without ever sleeping.
+    #[test]
+    fn zero_area_terminal_always_waits_for_input() {
+        let tick = Duration::from_millis(16);
+        let now = Instant::now();
+        for idle_redraw in [false, true] {
+            let config = RunConfig::default().idle_redraw(idle_redraw);
+            let no_tick = RunConfig::default()
+                .idle_redraw(idle_redraw)
+                .tick_rate(Duration::ZERO);
+            let mut state = FrameState::default();
+            // A frame deadline that has already passed, plus queued input.
+            state.idle.rendered = true;
+            state.idle.deadline = now.checked_sub(Duration::from_secs(1));
+            state.pending_input.push_back(crate::Event::key_char('a'));
+
+            for size in [(0, 24), (80, 0), (0, 0)] {
+                assert_eq!(
+                    super::super::input_wait(&state, &config, size),
+                    tick,
+                    "{size:?}"
+                );
+                assert!(
+                    !super::super::input_wait(&state, &no_tick, size).is_zero(),
+                    "a zero tick rate must not spin either"
+                );
+            }
+            // With an area the queued input is delivered at once.
+            assert_eq!(
+                super::super::input_wait(&state, &config, (80, 24)),
+                Duration::ZERO
+            );
+            state.pending_input.clear();
+            let expected = if config.idle_redraw {
+                tick
+            } else {
+                Duration::ZERO
+            };
+            assert_eq!(
+                super::super::input_wait(&state, &config, (80, 24)),
+                expected,
+                "a due deadline ends the wait only where a frame can run"
+            );
+        }
+    }
+
+    /// Drive an idle-skipping loop for `iterations` ticks, feeding one batch
+    /// of `input` per rendered frame, and return the ticks that rendered.
+    fn idle_loop_renders(
+        iterations: usize,
+        input: Vec<Vec<crate::Event>>,
+        mut f: impl FnMut(&mut Context),
+    ) -> Vec<usize> {
+        let config = skip_config();
+        let size = (40, 12);
+        let mut term = crate::Terminal::with_sink(size.0, size.1, crate::ColorDepth::TrueColor);
+        let mut state = FrameState::default();
+        let mut now = Instant::now();
+        let mut input = input.into_iter();
+        let mut events = Vec::new();
+        let mut rendered = Vec::new();
+        for tick in 0..iterations {
+            now += Duration::from_millis(16);
+            state.diagnostics.clock_override = Some(now);
+            if events.is_empty() {
+                events = input.next().unwrap_or_default();
+            }
+            let signals = LoopSignals {
+                input: !events.is_empty(),
+                ..LoopSignals::default()
+            };
+            if should_render(&mut state, &config, size, signals, now) {
+                let batch = std::mem::take(&mut events);
+                assert!(
+                    super::super::run_frame(&mut term, &mut state, &config, batch, false, &mut f)
+                        .unwrap()
+                );
+                record_frame_change(&mut state, &config, term.last_flush_changed());
+                rendered.push(tick);
+            }
+        }
+        rendered
+    }
+
+    fn scroll_rows(ui: &mut Context, scroll: &mut crate::ScrollState) {
+        ui.text("header");
+        let _ = ui.scrollable(scroll).h(5).col(|ui| {
+            for row in 0..20 {
+                ui.text(format!("row {row}"));
+            }
+        });
+    }
+
+    /// A selection drag held past a region edge scrolls the region to its
+    /// limit. With the button still down nothing changes after that, so the
+    /// loop must stop rendering instead of waking every tick.
+    #[test]
+    fn selection_drag_held_past_a_region_edge_goes_idle_at_the_limit() {
+        use crate::Event;
+        const TICKS: usize = 400;
+        // Frames before the press give the selection its scroll geometry.
+        let settle = || vec![Vec::new(), Vec::new(), Vec::new()];
+
+        // Held below the bottom edge: scrolls down to the end, then idles.
+        let mut scroll = crate::ScrollState::new();
+        let mut input = settle();
+        input.push(vec![Event::mouse_click(1, 2), Event::mouse_drag(1, 10)]);
+        let rendered = idle_loop_renders(TICKS, input, |ui| scroll_rows(ui, &mut scroll));
+        assert!(scroll.max_offset() > 0);
+        assert_eq!(scroll.offset, scroll.max_offset(), "scrolled to the end");
+        let last = *rendered.last().unwrap();
+        assert!(
+            last < TICKS / 2,
+            "still rendering at tick {last} with nothing left to scroll"
+        );
+
+        // Held above the top edge of a region that is already at the top.
+        let mut scroll = crate::ScrollState::new();
+        let mut input = settle();
+        input.push(vec![Event::mouse_click(1, 3), Event::mouse_drag(1, 0)]);
+        let rendered = idle_loop_renders(TICKS, input, |ui| scroll_rows(ui, &mut scroll));
+        assert_eq!(scroll.offset, 0);
+        let last = *rendered.last().unwrap();
+        assert!(
+            last < TICKS / 2,
+            "still rendering at tick {last} at offset 0"
+        );
+
+        // While the region can still move, every tick renders one step.
+        let mut scroll = crate::ScrollState::new();
+        let mut input = settle();
+        input.push(vec![Event::mouse_click(1, 2), Event::mouse_drag(1, 10)]);
+        let rendered = idle_loop_renders(12, input, |ui| scroll_rows(ui, &mut scroll));
+        assert!(scroll.offset > 0 && scroll.offset < scroll.max_offset());
+        assert_eq!(rendered.last(), Some(&11), "auto-scroll keeps ticking");
     }
 
     #[test]

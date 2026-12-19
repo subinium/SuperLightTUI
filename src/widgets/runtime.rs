@@ -6,10 +6,33 @@
 /// Accumulated static output lines for [`crate::run_static`].
 ///
 /// Use [`println`](Self::println) to append lines above the dynamic inline TUI.
+///
+/// # Memory
+///
+/// By default every line stays available through [`lines`](Self::lines) for
+/// the life of the value, although each one has already been written to the
+/// terminal's scrollback. An app that logs continuously therefore grows
+/// without bound, and it cannot call [`clear`](Self::clear) while the run
+/// loop holds the `&mut StaticOutput`. Give long-running apps a
+/// [history limit](Self::with_history_limit):
+///
+/// ```
+/// use slt::StaticOutput;
+///
+/// // Keep the last 1000 lines for inspection; older ones are dropped.
+/// let mut output = StaticOutput::new().with_history_limit(1000);
+/// output.println("starting");
+/// assert_eq!(output.lines(), ["starting"]);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct StaticOutput {
+    /// Retained lines. The live ones are `lines[start..]`; the slots before
+    /// `start` were dropped by the history limit and are compacted lazily.
     lines: Vec<String>,
+    start: usize,
     new_lines: Vec<String>,
+    /// Most lines to retain; `None` keeps all of them.
+    history_limit: Option<usize>,
 }
 
 impl StaticOutput {
@@ -18,16 +41,45 @@ impl StaticOutput {
         Self::default()
     }
 
+    /// Retain at most `limit` lines in [`lines`](Self::lines), dropping the
+    /// oldest first. A limit of `0` retains nothing.
+    ///
+    /// The limit only bounds what this value remembers. Every line is still
+    /// written to the terminal.
+    #[must_use]
+    pub fn with_history_limit(mut self, limit: usize) -> Self {
+        self.set_history_limit(Some(limit));
+        self
+    }
+
+    /// Change the history limit; `None` retains every line (the default).
+    /// Lines beyond a lowered limit are dropped immediately.
+    pub fn set_history_limit(&mut self, limit: Option<usize>) {
+        self.history_limit = limit;
+        self.enforce_history_limit();
+    }
+
+    /// The current history limit, if one is set.
+    pub fn history_limit(&self) -> Option<usize> {
+        self.history_limit
+    }
+
     /// Append one line of static output.
     pub fn println(&mut self, line: impl Into<String>) {
         let line = line.into();
-        self.lines.push(line.clone());
+        if self.history_limit != Some(0) {
+            self.lines.push(line.clone());
+            self.enforce_history_limit();
+        }
         self.new_lines.push(line);
     }
 
-    /// Return all accumulated static lines.
+    /// Return the retained static lines, oldest first.
+    ///
+    /// This is every line printed so far unless a
+    /// [history limit](Self::with_history_limit) is set.
     pub fn lines(&self) -> &[String] {
-        &self.lines
+        &self.lines[self.start..]
     }
 
     /// Drain and return only lines added since the previous drain.
@@ -38,7 +90,30 @@ impl StaticOutput {
     /// Clear all accumulated lines.
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.start = 0;
         self.new_lines.clear();
+    }
+
+    fn enforce_history_limit(&mut self) {
+        let Some(limit) = self.history_limit else {
+            return;
+        };
+        let live = self.lines.len() - self.start;
+        let excess = live.saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        // Free the dropped text now, and close the gap only once it is at
+        // least as large as what remains, so appending stays O(1) amortized
+        // rather than shifting the whole history on every line.
+        for dropped in &mut self.lines[self.start..self.start + excess] {
+            *dropped = String::new();
+        }
+        self.start += excess;
+        if self.start >= self.lines.len() - self.start {
+            self.lines.drain(..self.start);
+            self.start = 0;
+        }
     }
 }
 
@@ -111,12 +186,21 @@ pub(crate) struct SchedulerSlot {
 /// ```
 #[derive(Default)]
 pub struct SchedulerState {
-    /// `&'static str`-keyed slots (mirrors `named_states`).
+    /// Timer slots by id. Timer ids are `&'static str`, like `named_states`.
     pub(crate) named: std::collections::HashMap<&'static str, SchedulerSlot>,
-    /// Runtime-`String`-keyed slots for dynamic ids (mirrors `keyed_states`).
-    pub(crate) keyed: std::collections::HashMap<String, SchedulerSlot>,
     /// Exclusive-group claim table: `group -> claim state` (issue #248).
     pub(crate) exclusive: std::collections::HashMap<String, ExclusiveGroup>,
+}
+
+// Slots hold clock instants and bookkeeping with no useful textual form, so
+// `Debug` reports how many timers and exclusive groups are live.
+impl std::fmt::Debug for SchedulerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchedulerState")
+            .field("timers", &self.named.len())
+            .field("exclusive", &self.exclusive.len())
+            .finish()
+    }
 }
 
 /// Maximum stale claim ids retained per exclusive group. This bounds scheduler
@@ -186,12 +270,8 @@ impl SchedulerState {
     /// `run_frame_kernel`, mirroring the `named_states` writeback lifecycle.
     pub(crate) fn gc_untouched(&mut self) {
         self.named.retain(|_, slot| slot.touched_this_frame);
-        self.keyed.retain(|_, slot| slot.touched_this_frame);
         self.exclusive.retain(|_, group| group.touched_this_frame);
         for slot in self.named.values_mut() {
-            slot.touched_this_frame = false;
-        }
-        for slot in self.keyed.values_mut() {
             slot.touched_this_frame = false;
         }
         for group in self.exclusive.values_mut() {
@@ -199,11 +279,11 @@ impl SchedulerState {
         }
     }
 
-    /// Total number of live timer slots (named + keyed). Test-only accessor
-    /// used to assert GC of abandoned timers (issue #248).
+    /// Total number of live timer slots. Test-only accessor used to assert
+    /// GC of abandoned timers (issue #248).
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
-        self.named.len() + self.keyed.len()
+        self.named.len()
     }
 }
 

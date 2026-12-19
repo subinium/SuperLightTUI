@@ -40,7 +40,10 @@ impl HighlightRange {
 
     /// Check whether the given absolute line index falls within this range.
     pub fn contains(&self, line: usize) -> bool {
-        line >= self.start_line && line < self.start_line + self.line_count
+        // Compared as a distance from the start: both fields are public, and
+        // `start_line + line_count` overflows for a range at the top of the
+        // `usize` range.
+        line >= self.start_line && line - self.start_line < self.line_count
     }
 }
 
@@ -118,6 +121,10 @@ pub struct ScrollState {
     max_offset_y: u32,
     max_offset_x: u32,
     highlights: Vec<HighlightRange>,
+    /// Whether `highlights` is ordered by start line with no two ranges
+    /// overlapping, as search results are. Checked once when the highlights
+    /// are set, so each frame can look lines up by binary search.
+    highlights_ordered: bool,
     current_highlight: Option<usize>,
 }
 
@@ -143,6 +150,7 @@ impl Clone for ScrollState {
             max_offset_y: self.max_offset_y,
             max_offset_x: self.max_offset_x,
             highlights: self.highlights.clone(),
+            highlights_ordered: self.highlights_ordered,
             current_highlight: self.current_highlight,
         }
     }
@@ -166,6 +174,7 @@ impl ScrollState {
             max_offset_y: 0,
             max_offset_x: 0,
             highlights: Vec::new(),
+            highlights_ordered: true,
             current_highlight: None,
         }
     }
@@ -408,9 +417,21 @@ impl ScrollState {
     ///
     /// Selecting the first highlight automatically when the list is non-empty
     /// matches the behavior of search-result navigation in code editors.
+    ///
+    /// Ranges may come in any order and may overlap; a line covered by
+    /// several ranges belongs to the first one in the list. Ranges sorted by
+    /// start line that do not overlap (the usual shape of search results) are
+    /// the cheapest to render: each visible line is then found by binary
+    /// search.
     pub fn set_highlights(&mut self, ranges: &[HighlightRange]) {
         self.highlights.clear();
         self.highlights.extend_from_slice(ranges);
+        self.highlights_ordered = ranges.windows(2).all(|pair| {
+            pair[0]
+                .start_line
+                .checked_add(pair[0].line_count)
+                .is_some_and(|end| pair[1].start_line >= end)
+        });
         self.current_highlight = if self.highlights.is_empty() {
             None
         } else {
@@ -431,7 +452,15 @@ impl ScrollState {
     /// Clear all highlights and reset the current index.
     pub fn clear_highlights(&mut self) {
         self.highlights.clear();
+        self.highlights_ordered = true;
         self.current_highlight = None;
+    }
+
+    /// Whether the highlights are ordered by start line with no two ranges
+    /// overlapping, so the range containing a line can be found by binary
+    /// search over [`highlights`](Self::highlights).
+    pub(crate) fn highlights_ordered(&self) -> bool {
+        self.highlights_ordered
     }
 
     /// Advance to the next highlight, scrolling the viewport to show it.
@@ -480,10 +509,12 @@ impl ScrollState {
         let target = range.start_line;
         let viewport = self.viewport_height as usize;
         let max_offset = self.max_offset();
+        // `offset` and the range's fields are public, so the sums saturate
+        // instead of overflowing on values near `usize::MAX`.
         if target < self.offset {
             self.offset = target.saturating_sub(1).min(max_offset);
-        } else if viewport > 0 && target >= self.offset + viewport {
-            let desired = target + 2;
+        } else if viewport > 0 && target >= self.offset.saturating_add(viewport) {
+            let desired = target.saturating_add(2);
             let new_offset = desired.saturating_sub(viewport);
             self.offset = new_offset.min(max_offset);
         } else if self.offset > max_offset {
@@ -537,16 +568,41 @@ impl SplitPaneState {
     }
 
     /// Override the minimum ratio for either pane (clamped to `[0.0, 0.49]`).
+    ///
+    /// A non-finite `min` keeps the default (`0.10`).
     #[must_use]
     pub fn with_min_ratio(mut self, min: f64) -> Self {
-        self.min_ratio = min.clamp(0.0, 0.49);
-        self.ratio = self.ratio.clamp(self.min_ratio, 1.0 - self.min_ratio);
+        self.min_ratio = if min.is_finite() {
+            min.clamp(0.0, 0.49)
+        } else {
+            DEFAULT_SPLIT_MIN_RATIO
+        };
+        self.ratio = self.clamp_ratio(self.ratio);
         self
     }
 
     /// Set the ratio, clamped to `[min_ratio, 1.0 - min_ratio]`.
     pub fn set_ratio(&mut self, ratio: f64) {
-        self.ratio = ratio.clamp(self.min_ratio, 1.0 - self.min_ratio);
+        self.ratio = self.clamp_ratio(ratio);
+    }
+
+    /// Clamp `ratio` into `[min_ratio, 1.0 - min_ratio]`.
+    ///
+    /// `ratio` and `min_ratio` are public fields, so neither is trusted:
+    /// `f64::clamp` panics when its bounds are inverted or NaN. An
+    /// out-of-range `min_ratio` is read as the nearest valid value, a
+    /// non-finite one as the default, and a NaN `ratio` as an even split.
+    pub(crate) fn clamp_ratio(&self, ratio: f64) -> f64 {
+        let min = if self.min_ratio.is_finite() {
+            self.min_ratio.clamp(0.0, 0.5)
+        } else {
+            DEFAULT_SPLIT_MIN_RATIO
+        };
+        if ratio.is_nan() {
+            0.5
+        } else {
+            ratio.clamp(min, 1.0 - min)
+        }
     }
 }
 
@@ -576,6 +632,7 @@ impl Default for SplitPaneState {
 /// # });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum GridColumn {
     /// Equal-width column with grow weight 1 (default `grid()` behavior).
     Auto,

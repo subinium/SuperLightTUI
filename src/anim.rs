@@ -126,6 +126,21 @@ pub struct Tween {
     on_complete: Option<Box<dyn FnMut()>>,
 }
 
+// The completion callback is an opaque closure, so `Debug` is written by hand
+// and reports whether one is set rather than deriving.
+impl std::fmt::Debug for Tween {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tween")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("duration_ticks", &self.duration_ticks)
+            .field("start_tick", &self.start_tick)
+            .field("done", &self.done)
+            .field("has_on_complete", &self.on_complete.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Tween {
     /// Create a new tween from `from` to `to` over `duration_ticks` ticks.
     ///
@@ -309,6 +324,19 @@ pub struct Keyframes {
     done: bool,
     completion_fired: bool,
     on_complete: Option<Box<dyn FnMut()>>,
+}
+
+impl std::fmt::Debug for Keyframes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keyframes")
+            .field("duration_ticks", &self.duration_ticks)
+            .field("start_tick", &self.start_tick)
+            .field("stops", &self.stops.len())
+            .field("loop_mode", &self.loop_mode)
+            .field("done", &self.done)
+            .field("has_on_complete", &self.on_complete.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Keyframes {
@@ -514,6 +542,19 @@ pub struct Sequence {
     on_complete: Option<Box<dyn FnMut()>>,
 }
 
+impl std::fmt::Debug for Sequence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sequence")
+            .field("segments", &self.segments.len())
+            .field("total_duration", &self.total_duration)
+            .field("loop_mode", &self.loop_mode)
+            .field("start_tick", &self.start_tick)
+            .field("done", &self.done)
+            .field("has_on_complete", &self.on_complete.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Sequence {
     fn default() -> Self {
         Self::new()
@@ -662,6 +703,22 @@ pub struct Stagger {
     done: bool,
     completion_fired: bool,
     on_complete: Option<Box<dyn FnMut()>>,
+}
+
+impl std::fmt::Debug for Stagger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stagger")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("duration_ticks", &self.duration_ticks)
+            .field("start_tick", &self.start_tick)
+            .field("delay_ticks", &self.delay_ticks)
+            .field("loop_mode", &self.loop_mode)
+            .field("item_count", &self.item_count)
+            .field("done", &self.done)
+            .field("has_on_complete", &self.on_complete.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Stagger {
@@ -933,6 +990,20 @@ pub struct Spring {
     on_settle: Option<Box<dyn FnMut()>>,
 }
 
+impl std::fmt::Debug for Spring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spring")
+            .field("value", &self.value)
+            .field("target", &self.target)
+            .field("velocity", &self.velocity)
+            .field("stiffness", &self.stiffness)
+            .field("damping", &self.damping)
+            .field("settled", &self.settled)
+            .field("has_on_settle", &self.on_settle.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Spring {
     /// Create a new spring at `initial` position with the given physics parameters.
     ///
@@ -1034,6 +1105,21 @@ fn clamp01(t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The animation types carry opaque callbacks; they still have to be
+    /// printable so an app state struct holding them can derive `Debug`.
+    #[test]
+    fn animation_types_are_debug_and_report_their_callback() {
+        let tween = Tween::new(0.0, 1.0, 10);
+        assert!(format!("{tween:?}").contains("has_on_complete: false"));
+        let tween = tween.on_complete(|| {});
+        assert!(format!("{tween:?}").contains("has_on_complete: true"));
+
+        assert!(format!("{:?}", Keyframes::new(10).stop(0.0, 1.0)).contains("stops: 1"));
+        assert!(format!("{:?}", Sequence::new()).starts_with("Sequence"));
+        assert!(format!("{:?}", Stagger::new(0.0, 1.0, 10)).contains("item_count"));
+        assert!(format!("{:?}", Spring::new(0.0, 0.2, 0.8)).contains("settled"));
+    }
     use std::cell::Cell;
     use std::rc::Rc;
 

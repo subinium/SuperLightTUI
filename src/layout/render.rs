@@ -989,7 +989,10 @@ fn render_inner(
                         fallback = wrap_segments(segs, node.size.0);
                         &fallback
                     };
-                    for (i, line_segs) in wrapped.iter().enumerate() {
+                    // The node's height is the wrapped line count clamped to
+                    // its min/max height; lines past it belong to whatever is
+                    // laid out below and must not be drawn over it.
+                    for (i, line_segs) in wrapped.iter().take(node.size.1 as usize).enumerate() {
                         let line_y = sy + i as i64;
                         if line_y < 0 {
                             continue;
@@ -1029,7 +1032,7 @@ fn render_inner(
                         fallback = wrap_lines(text, node.size.0);
                         fallback.as_slice()
                     };
-                    for (i, line) in lines.iter().enumerate() {
+                    for (i, line) in lines.iter().take(node.size.1 as usize).enumerate() {
                         let line_y = sy + i as i64;
                         if line_y < 0 {
                             continue;
@@ -1062,24 +1065,12 @@ fn render_inner(
                     // Measured once when the node was built (#494).
                     let text_width = td.width;
                     if node.truncate && text_width > node.size.0 && node.size.0 > 1 {
-                        let truncated = truncate_with_ellipsis(text, node.size.0 as usize);
-                        let trunc_width = u32::try_from(crate::cell::display_width(&truncated))
-                            .unwrap_or(u32::MAX);
-                        let x_align = if trunc_width < node.size.0 {
-                            match node.align {
-                                Align::Start => 0,
-                                Align::Center => (node.size.0 - trunc_width) / 2,
-                                Align::End => node.size.0 - trunc_width,
-                            }
-                        } else {
-                            0
-                        };
-                        set_measured_string_clipped_x(
+                        draw_truncated(
                             buf,
-                            sx + i64::from(x_align),
-                            sy as u32,
-                            &truncated,
-                            trunc_width,
+                            (sx, sy as u32),
+                            text,
+                            node.size.0,
+                            node.align,
                             style,
                             td.link_url.as_deref(),
                         );
@@ -1403,29 +1394,147 @@ fn render_scroll_indicators(
     }
 }
 
+/// The glyph that stands in for the cut part of a truncated text.
+const ELLIPSIS: &str = "\u{2026}";
+
+/// Where a text is cut to make room for the ellipsis.
+struct EllipsisCut {
+    /// Byte length of the kept prefix; always a grapheme-cluster boundary.
+    end: usize,
+    /// Sum of the display widths of the kept clusters.
+    width: usize,
+    /// Whether every kept cluster is stored in a cell unchanged, so that
+    /// `width` is exactly the columns [`Buffer::set_string`] advances over
+    /// the prefix. Normalization shortens an over-long cluster and replaces
+    /// a control, either of which can change the cluster's width.
+    verbatim: bool,
+}
+
+/// Find the longest prefix of `text` that leaves one of `max_width` columns
+/// for the ellipsis.
+///
+/// Stops on grapheme-cluster boundaries: a cluster (ZWJ flag, family emoji,
+/// Indic / Thai syllable) that would overflow is dropped whole before the
+/// ellipsis, never half-emitted.
+fn ellipsis_cut(text: &str, max_width: usize) -> EllipsisCut {
+    let target = max_width.saturating_sub(1);
+    let mut cut = EllipsisCut {
+        end: 0,
+        width: 0,
+        verbatim: true,
+    };
+    for g in text.graphemes(true) {
+        let g_width = crate::cell::display_width(g);
+        if cut.width + g_width > target {
+            break;
+        }
+        cut.end += g.len();
+        cut.width += g_width;
+        cut.verbatim &= g.len() <= crate::cell::MAX_CELL_SYMBOL_BYTES
+            && !g.chars().next().is_some_and(crate::cell::is_control_char);
+    }
+    cut
+}
+
 pub(super) fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
     if max_width == 1 {
-        return "\u{2026}".to_string();
+        return ELLIPSIS.to_string();
     }
-    let target = max_width - 1;
-    let mut result = String::new();
-    let mut width = 0;
-    // Stop on grapheme-cluster boundaries: a cluster (ZWJ flag, family emoji,
-    // Indic / Thai syllable) that would overflow `target` is dropped whole
-    // before the ellipsis, never half-emitted.
-    for g in text.graphemes(true) {
-        let ch_width = crate::cell::display_width(g);
-        if width + ch_width > target {
-            break;
-        }
-        result.push_str(g);
-        width += ch_width;
-    }
-    result.push('\u{2026}');
+    let prefix = &text[..ellipsis_cut(text, max_width).end];
+    let mut result = String::with_capacity(prefix.len() + ELLIPSIS.len());
+    result.push_str(prefix);
+    result.push_str(ELLIPSIS);
     result
+}
+
+/// Whether a grapheme-cluster break separates `ch` from an ellipsis written
+/// right after it.
+///
+/// The ellipsis is none of the classes that join a preceding scalar, so the
+/// only rule left is GB9b: a Prepend scalar joins whatever follows it. The
+/// segmenter decides, so the answer tracks its Unicode tables.
+fn breaks_before_ellipsis(ch: char) -> bool {
+    if ch.is_ascii() || crate::cell::standalone_scalar(ch) {
+        return true;
+    }
+    // Seven bytes at most: stays inline, no allocation.
+    let mut probe = compact_str::CompactString::const_new("");
+    probe.push(ch);
+    probe.push_str(ELLIPSIS);
+    probe.graphemes(true).nth(1).is_some()
+}
+
+/// Draw `text` cut to `max_width` columns at `(x, y)`, the ellipsis taking
+/// the place of what was cut, aligned within those columns.
+///
+/// The kept prefix and the ellipsis are drawn as two runs straight from
+/// `text`, so a truncated text costs no allocation per frame. That writes
+/// the same cells as the two joined into one string unless the joined line
+/// is treated as a unit: bidi reordering moves the ellipsis, a Prepend
+/// scalar at the cut absorbs it into its cluster, and a prefix whose cells
+/// do not add up to its measured width shifts it. Those rare lines are
+/// joined and drawn as one string.
+fn draw_truncated(
+    buf: &mut Buffer,
+    (x, y): (i64, u32),
+    text: &str,
+    max_width: u32,
+    align: Align,
+    style: Style,
+    link: Option<&str>,
+) {
+    let cut = ellipsis_cut(text, max_width as usize);
+    let prefix = &text[..cut.end];
+    let two_runs = cut.verbatim
+        && prefix
+            .chars()
+            .next_back()
+            .is_none_or(breaks_before_ellipsis)
+        && !needs_reorder(prefix);
+
+    // Alignment offset of a line `width` columns wide.
+    let aligned = |width: usize| {
+        let width = u32::try_from(width).unwrap_or(u32::MAX);
+        let offset = if width < max_width {
+            match align {
+                Align::Start => 0,
+                Align::Center => (max_width - width) / 2,
+                Align::End => max_width - width,
+            }
+        } else {
+            0
+        };
+        (x + i64::from(offset), width)
+    };
+    if two_runs {
+        let (x, _) =
+            aligned(crate::cell::display_width(prefix) + crate::cell::display_width(ELLIPSIS));
+        let prefix_width = u32::try_from(cut.width).unwrap_or(u32::MAX);
+        let ellipsis_x =
+            set_measured_string_clipped_x(buf, x, y, prefix, prefix_width, style, link);
+        set_string_clipped_x(buf, ellipsis_x, y, ELLIPSIS, style, link);
+    } else {
+        let joined = truncate_with_ellipsis(text, max_width as usize);
+        let (x, width) = aligned(crate::cell::display_width(&joined));
+        set_measured_string_clipped_x(buf, x, y, &joined, width, style, link);
+    }
+}
+
+/// Whether drawing `text` reorders it into visual order.
+#[inline]
+fn needs_reorder(text: &str) -> bool {
+    #[cfg(feature = "bidi")]
+    {
+        crate::buffer::needs_bidi_reorder(text)
+    }
+    #[cfg(not(feature = "bidi"))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1494,6 +1603,120 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The truncation draw before it stopped building a string per frame:
+    /// the kept text and the ellipsis joined and drawn as one line.
+    fn draw_truncated_joined(
+        buf: &mut Buffer,
+        (x, y): (i64, u32),
+        text: &str,
+        max_width: u32,
+        align: Align,
+        style: Style,
+        link: Option<&str>,
+    ) {
+        let target = max_width as usize - 1;
+        let mut truncated = String::new();
+        let mut width = 0;
+        for g in text.graphemes(true) {
+            let g_width = crate::cell::display_width(g);
+            if width + g_width > target {
+                break;
+            }
+            truncated.push_str(g);
+            width += g_width;
+        }
+        truncated.push('\u{2026}');
+        let trunc_width = u32::try_from(crate::cell::display_width(&truncated)).unwrap_or(u32::MAX);
+        let x_align = if trunc_width < max_width {
+            match align {
+                Align::Start => 0,
+                Align::Center => (max_width - trunc_width) / 2,
+                Align::End => max_width - trunc_width,
+            }
+        } else {
+            0
+        };
+        set_measured_string_clipped_x(
+            buf,
+            x + i64::from(x_align),
+            y,
+            &truncated,
+            trunc_width,
+            style,
+            link,
+        );
+    }
+
+    mod truncation_differential {
+        use super::*;
+        use crate::cell::test_strategies::{cell_text, fragment};
+        use proptest::prelude::*;
+
+        /// Mostly-ASCII lines with the occasional stress fragment, plus the
+        /// fragment-only lines of the cell tests.
+        fn line() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => prop::collection::vec(
+                    prop_oneof![3 => "[ -~]{1,8}", 1 => fragment()],
+                    0..8,
+                )
+                .prop_map(|parts| parts.concat()),
+                1 => cell_text(),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4096))]
+
+            #[test]
+            fn two_run_truncation_writes_the_cells_of_the_joined_line(
+                text in line(),
+                max_width in 2u32..16,
+                x in -6i64..8,
+                align in prop::sample::select(vec![Align::Start, Align::Center, Align::End]),
+                linked in any::<bool>(),
+                ambiguous_wide in any::<bool>(),
+            ) {
+                let area = Rect::new(2, 3, 20, 1);
+                let style = Style::new().fg(Color::Red);
+                let link = linked.then_some("https://example.com/a-link-longer-than-inline");
+                let mut drawn = Buffer::empty(area);
+                let mut reference = Buffer::empty(area);
+                // Neighbours a stray zero-width or wide write would disturb.
+                for buf in [&mut drawn, &mut reference] {
+                    buf.set_string(2, 3, "....................", Style::new());
+                }
+                crate::width::set_ambiguous_wide(ambiguous_wide);
+                draw_truncated(&mut drawn, (x, 3), &text, max_width, align, style, link);
+                draw_truncated_joined(&mut reference, (x, 3), &text, max_width, align, style, link);
+                crate::width::set_ambiguous_wide(false);
+                prop_assert!(
+                    drawn.content == reference.content,
+                    "{:?}\n two runs: {:?}\n joined:   {:?}",
+                    text,
+                    drawn.content.iter().map(|cell| cell.symbol.as_str()).collect::<Vec<_>>(),
+                    reference.content.iter().map(|cell| cell.symbol.as_str()).collect::<Vec<_>>(),
+                );
+            }
+        }
+
+        #[test]
+        fn lines_treated_as_a_unit_are_joined() {
+            // Prepend scalar at the cut: it absorbs the ellipsis.
+            assert!(!breaks_before_ellipsis('\u{0600}'));
+            assert!(breaks_before_ellipsis('a'));
+            assert!(breaks_before_ellipsis('\u{4e16}'));
+            assert!(breaks_before_ellipsis('\u{301}'));
+            assert!(breaks_before_ellipsis('\u{200d}'));
+            assert!(breaks_before_ellipsis('\u{d55c}'));
+            // Over-long and control-led clusters are not stored verbatim.
+            assert!(ellipsis_cut("abc", 8).verbatim);
+            assert!(!ellipsis_cut("a\nb", 8).verbatim);
+            let long = format!("a{}", "\u{301}".repeat(20));
+            assert!(!ellipsis_cut(&long, 8).verbatim);
         }
     }
 

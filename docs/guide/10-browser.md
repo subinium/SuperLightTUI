@@ -4,9 +4,9 @@
 application supplies its own `cdylib`, wasm-bindgen entry point, and retained
 `WasmAppHandle`. No npm package publication is required.
 
-> **Deferred in 0.26 (#367).** Browser support is not part of the 0.26
-> release. `slt-wasm` is not published with superlighttui 0.26.0; the latest
-> version on crates.io is **slt-wasm 0.25.0**, which depends on superlighttui
+> **Deferred since 0.26 (#367).** Browser support is not part of the 0.26
+> or 0.27 releases. `slt-wasm` is not published with superlighttui 0.26.x or
+> 0.27.0; the latest version on crates.io is **slt-wasm 0.25.0**, which depends on superlighttui
 > 0.25.0. The crate stays in this repository (`publish = false`) and still
 > builds for `wasm32-unknown-unknown`, but CI and the release workflow no
 > longer build, test or publish it. Treat this page as the reference for the
@@ -35,7 +35,7 @@ disposes the retained Rust runtime. No Node toolchain is needed to run it.
 
 For an independent consumer from crates.io, pin the last published pair,
 0.25.0 (slt-wasm 0.25.0 depends on superlighttui 0.25.0, so the root crate
-cannot be 0.26 here):
+cannot be 0.26 or later here):
 
 ```toml
 [package]
@@ -55,9 +55,9 @@ web-sys = { version = "0.3", features = ["HtmlElement"] }
 
 Use the example's `src/lib.rs` and HTML loading pattern. Do not enable the root
 crate's native defaults through another dependency: Cargo unifies features.
-To try the 0.26 APIs in the browser, build against this repository with path
-dependencies, as the example does; there is no 0.26 registry release of
-`slt-wasm`.
+To try current APIs in the browser, build against this repository with path
+dependencies, as the example does; no `slt-wasm` release after 0.25.0 is on
+the registry.
 
 ## Mounting And Options
 

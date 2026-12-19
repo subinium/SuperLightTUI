@@ -121,11 +121,30 @@ pub(super) fn nice_number(value: f64, round: bool) -> f64 {
     nice_fraction * power
 }
 
+/// Magnitude from which a tick label is written in scientific notation.
+///
+/// Fixed notation spends one cell per digit, so a value around `1e300` would
+/// ask for a label hundreds of cells wide and leave no room for the plot.
+/// Below this bound it is at most 15 integer digits, which still fits beside
+/// a plot and keeps values such as millisecond timestamps exact.
+const SCIENTIFIC_FROM: f64 = 1e15;
+
+/// Format a tick `value` of an axis whose ticks are `step` apart.
+///
+/// The step picks the precision: enough decimals in fixed notation, or
+/// enough mantissa digits in scientific notation, to tell neighboring ticks
+/// apart (capped at six).
 pub(super) fn format_number(value: f64, step: f64) -> String {
     if !value.is_finite() {
         return "0".to_string();
     }
     let abs_step = step.abs().max(f64::EPSILON);
+    if value.abs() >= SCIENTIFIC_FROM {
+        // One digit past the step's leading digit, as in fixed notation.
+        let decades = value.abs().log10().floor() - abs_step.log10().floor();
+        let digits = (decades as i32).saturating_add(1).clamp(0, 6) as usize;
+        return format!("{value:.digits$e}");
+    }
     let precision = if abs_step >= 1.0 {
         0
     } else {
@@ -228,6 +247,38 @@ mod tests {
         assert_eq!(finite_ratio(0.0, -f64::MAX, f64::MAX), Some(0.5));
         assert_eq!(finite_ratio(f64::MAX, -f64::MAX, f64::MAX), Some(1.0));
         assert_eq!(finite_ratio(f64::NAN, 0.0, 1.0), None);
+    }
+
+    #[test]
+    fn huge_tick_labels_fall_back_to_scientific_notation() {
+        // Neighboring ticks stay distinguishable.
+        assert_eq!(format_number(1.0e300, 5.0e299), "1.00e300");
+        assert_eq!(format_number(1.5e300, 5.0e299), "1.50e300");
+        assert_eq!(format_number(-2.5e300, 5.0e299), "-2.50e300");
+        assert_eq!(format_number(7.5e299, 2.5e299), "7.5e299");
+        assert_eq!(format_number(3.0e15, 1.0e15), "3.0e15");
+        assert_eq!(format_number(1.234e20, 1.0e17), "1.2340e20");
+        // The mantissa is capped however fine the step is.
+        assert_eq!(format_number(1.0e300, 1.0), "1.000000e300");
+        assert_eq!(format_number(0.0, 5.0e299), "0");
+        // Every label of an extreme axis stays short.
+        for (min, max) in [(1.0e300, 3.0e300), (-f64::MAX, f64::MAX), (0.0, 1.0e18)] {
+            let ticks = build_tui_ticks(min, max, 40);
+            for value in &ticks.values {
+                let label = format_number(*value, ticks.step);
+                assert!(label.len() <= 16, "{value:e} -> {label:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_tick_labels_keep_fixed_notation() {
+        assert_eq!(format_number(1500.0, 500.0), "1500");
+        assert_eq!(format_number(0.25, 0.05), "0.250");
+        assert_eq!(format_number(-3.0, 1.0), "-3");
+        // Millisecond timestamps stay exact.
+        assert_eq!(format_number(1_700_000_000_000.0, 1000.0), "1700000000000");
+        assert_eq!(format_number(999_999_999_999_999.0, 1.0), "999999999999999");
     }
 
     #[test]

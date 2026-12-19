@@ -287,3 +287,26 @@ fn run_config_max_fps_after_no_fps_cap() {
     let config = RunConfig::default().no_fps_cap().max_fps(30);
     assert_eq!(config.max_fps, Some(30));
 }
+
+/// Issue #278: an external integration drives the render pipeline from its own
+/// event loop, so the crossterm backends and the event conversion must be
+/// nameable from outside the crate. Privacy is only checked across a crate
+/// boundary, which is why this lives in an integration test.
+#[cfg(feature = "crossterm")]
+#[test]
+fn crossterm_backends_and_event_conversion_are_public() {
+    fn assert_backend<T: Backend>() {}
+    assert_backend::<slt::Terminal>();
+    assert_backend::<slt::InlineTerminal>();
+
+    let convert: fn(slt::crossterm::event::Event) -> Option<slt::Event> =
+        slt::event::from_crossterm;
+    assert_eq!(
+        convert(slt::crossterm::event::Event::Resize(80, 24)),
+        Some(slt::Event::Resize(80, 24))
+    );
+    assert_eq!(
+        convert(slt::crossterm::event::Event::FocusGained),
+        Some(slt::Event::FocusGained)
+    );
+}

@@ -1,60 +1,13 @@
-//! Demo-parity tests for the hook and focus demos (`use_state_keyed`,
-//! `use_effect`, `named_focus`).
+//! Demo-parity tests for the hook and focus demos (`use_effect`,
+//! `named_focus`).
 //!
 //! These tests don't import the demo binaries. Instead, they re-run the same
 //! UI shape inside a `TestBackend` so any regression in the demo's
 //! underlying mechanism shows up as a CI failure here, separate from the
-//! demo binary.
+//! demo binary. The keyed-state mechanism behind `examples/use_state_keyed.rs`
+//! is covered by `tests/hooks_focus.rs`.
 
-use slt::{Border, Color, KeyCode, KeyModifiers, TestBackend};
-
-// ----------------------------------------------------------------
-// examples/use_state_keyed.rs — list with per-row counters
-// ----------------------------------------------------------------
-
-#[test]
-fn demo_use_state_keyed_renders_three_rows_with_independent_state() {
-    let mut tb = TestBackend::new(80, 12);
-
-    // Frame 0: render three rows; mutate row 1 only.
-    tb.render(|ui| {
-        let _ = ui
-            .bordered(Border::Rounded)
-            .title("keyed demo")
-            .p(1)
-            .col(|ui| {
-                for i in 0..3 {
-                    let counter = ui.use_state_keyed(format!("counter-{i}"), || 0i32);
-                    if i == 1 {
-                        *counter.get_mut(ui) = 7;
-                    }
-                    let v = *counter.get(ui);
-                    ui.text(format!("item {i} = {v}"));
-                }
-            });
-    });
-    let s = tb.to_string_trimmed();
-    assert!(s.contains("item 0 = 0"), "row 0 should be 0\n{s}");
-    assert!(
-        s.contains("item 1 = 7"),
-        "row 1 must show its mutated value\n{s}"
-    );
-    assert!(s.contains("item 2 = 0"), "row 2 should remain 0\n{s}");
-
-    // Frame 1: render the same three rows — row 1's value persists.
-    tb.render(|ui| {
-        let _ = ui.col(|ui| {
-            for i in 0..3 {
-                let counter = ui.use_state_keyed(format!("counter-{i}"), || 999i32);
-                ui.text(format!("item {i} = {}", counter.get(ui)));
-            }
-        });
-    });
-    let s = tb.to_string_trimmed();
-    assert!(s.contains("item 1 = 7"), "persisted across frames\n{s}");
-    // 999 init must NOT have re-run.
-    assert!(!s.contains("999"), "init closure should not re-fire\n{s}");
-}
+use slt::{KeyCode, KeyModifiers, TestBackend};
 
 // ----------------------------------------------------------------
 // examples/use_effect.rs — counter + effect log
@@ -170,20 +123,6 @@ fn demo_named_focus_focus_by_name_jumps_directly() {
         });
         assert_eq!(ui.focused_name(), Some("city"));
     });
-}
-
-#[test]
-fn demo_named_focus_button_renders_with_color() {
-    // Smoke test that the color-coding logic from the keyed-demo compiles
-    // and renders without panic when stitched into a real frame.
-    let mut tb = TestBackend::new(40, 6);
-    tb.render(|ui| {
-        let counter = ui.use_state_keyed("smoke-0", || 5i32);
-        let v = *counter.get(ui);
-        let color = if v > 0 { Color::Green } else { Color::Red };
-        ui.text(format!("value={v}")).fg(color);
-    });
-    assert!(tb.to_string_trimmed().contains("value=5"));
 }
 
 // ----------------------------------------------------------------

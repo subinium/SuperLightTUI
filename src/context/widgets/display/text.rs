@@ -255,7 +255,9 @@ impl<'a> Text<'a> {
         self
     }
 
-    /// Fixed width in columns (padded or truncated).
+    /// Fixed width in columns. Shorter text is padded. Longer text keeps
+    /// drawing past the width unless [`truncate`](Self::truncate) or
+    /// [`wrap`](Self::wrap) is also set.
     #[inline]
     pub fn w(self, value: u32) -> Self {
         self.constraints(|c| *c = c.w(value))
@@ -498,6 +500,7 @@ impl Context {
             url: url_str,
             style,
             wrap: false,
+            truncate: false,
             margin: Margin::default(),
             constraints: Constraints::default(),
         });
@@ -661,7 +664,9 @@ impl Context {
     }
 
     fn truncate_text_at(&mut self, idx: usize) {
-        if let Some(Command::Text { truncate, .. }) = self.commands.get_mut(idx) {
+        if let Some(Command::Text { truncate, .. } | Command::Link { truncate, .. }) =
+            self.commands.get_mut(idx)
+        {
             *truncate = true;
         }
     }

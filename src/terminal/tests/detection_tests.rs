@@ -52,6 +52,55 @@ struct GraphicsEnv<'a> {
 #[cfg(all(test, feature = "crossterm"))]
 static GRAPHICS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Every variable the graphics env-fallback policy reads. `with_graphics_env`
+/// owns all of them for the duration of a test so the result never depends on
+/// the shell that launched `cargo test`: an SSH session (`SSH_CONNECTION`,
+/// `SSH_TTY`), mosh (`MOSH_IP`) or a Zellij pane would otherwise flip the
+/// `TERM_PROGRAM` identity checks and the multiplexer policy.
+#[cfg(all(test, feature = "crossterm"))]
+const GRAPHICS_ENV_VARS: &[&str] = &[
+    "TERM",
+    "TERM_PROGRAM",
+    "SLT_FORCE_SIXEL",
+    "SLT_FORCE_ITERM",
+    "SLT_FORCE_KITTY",
+    "SLT_DISABLE_SIXEL",
+    "SLT_DISABLE_ITERM",
+    "SLT_DISABLE_KITTY",
+    "TMUX",
+    "STY",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "MOSH_IP",
+];
+
+/// Restores the saved environment on drop, so a failing assertion inside the
+/// test closure cannot leak its environment into the next detection test.
+#[cfg(all(test, feature = "crossterm"))]
+struct GraphicsEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+#[cfg(all(test, feature = "crossterm"))]
+impl Drop for GraphicsEnvRestore {
+    #[expect(
+        unsafe_code,
+        reason = "edition 2024 env mutation; serialised by GRAPHICS_ENV_GUARD"
+    )]
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            // SAFETY: the caller still holds GRAPHICS_ENV_GUARD (the restore
+            // guard is declared after the lock guard, so it drops first).
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(test, feature = "crossterm"))]
 #[expect(
     unsafe_code,
@@ -59,85 +108,39 @@ static GRAPHICS_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 )]
 fn with_graphics_env<F: FnOnce()>(env: GraphicsEnv<'_>, f: F) {
     let _g = GRAPHICS_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_term = std::env::var("TERM").ok();
-    let prev_program = std::env::var("TERM_PROGRAM").ok();
-    let prev_sixel = std::env::var("SLT_FORCE_SIXEL").ok();
-    let prev_iterm = std::env::var("SLT_FORCE_ITERM").ok();
-    let prev_kitty = std::env::var("SLT_FORCE_KITTY").ok();
-    let prev_tmux = std::env::var("TMUX").ok();
-    let prev_sty = std::env::var("STY").ok();
+    let _restore = GraphicsEnvRestore(
+        GRAPHICS_ENV_VARS
+            .iter()
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect(),
+    );
+
+    let flag = |set: bool, value: &'static str| set.then_some(value);
+    let wanted: [(&str, Option<&str>); 7] = [
+        ("TERM", env.term),
+        ("TERM_PROGRAM", env.term_program),
+        ("SLT_FORCE_SIXEL", flag(env.force_sixel, "1")),
+        ("SLT_FORCE_ITERM", flag(env.force_iterm, "1")),
+        ("SLT_FORCE_KITTY", flag(env.force_kitty, "1")),
+        ("TMUX", flag(env.tmux, "/tmp/tmux-1000/default,1,0")),
+        ("STY", flag(env.sty, "1234.pts-0.host")),
+    ];
 
     // SAFETY (edition 2024): set_var/remove_var are unsafe because env
     // mutation races concurrent reads. GRAPHICS_ENV_GUARD serializes these
     // tests so no other detection test observes a torn update.
     unsafe {
-        match env.term {
-            Some(v) => std::env::set_var("TERM", v),
-            None => std::env::remove_var("TERM"),
+        for name in GRAPHICS_ENV_VARS {
+            std::env::remove_var(name);
         }
-        match env.term_program {
-            Some(v) => std::env::set_var("TERM_PROGRAM", v),
-            None => std::env::remove_var("TERM_PROGRAM"),
-        }
-        if env.force_sixel {
-            std::env::set_var("SLT_FORCE_SIXEL", "1");
-        } else {
-            std::env::remove_var("SLT_FORCE_SIXEL");
-        }
-        if env.force_iterm {
-            std::env::set_var("SLT_FORCE_ITERM", "1");
-        } else {
-            std::env::remove_var("SLT_FORCE_ITERM");
-        }
-        if env.force_kitty {
-            std::env::set_var("SLT_FORCE_KITTY", "1");
-        } else {
-            std::env::remove_var("SLT_FORCE_KITTY");
-        }
-        if env.tmux {
-            std::env::set_var("TMUX", "/tmp/tmux-1000/default,1,0");
-        } else {
-            std::env::remove_var("TMUX");
-        }
-        if env.sty {
-            std::env::set_var("STY", "1234.pts-0.host");
-        } else {
-            std::env::remove_var("STY");
+        for (name, value) in wanted {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            }
         }
     }
 
     f();
-
-    unsafe {
-        match prev_term {
-            Some(v) => std::env::set_var("TERM", v),
-            None => std::env::remove_var("TERM"),
-        }
-        match prev_program {
-            Some(v) => std::env::set_var("TERM_PROGRAM", v),
-            None => std::env::remove_var("TERM_PROGRAM"),
-        }
-        match prev_sixel {
-            Some(v) => std::env::set_var("SLT_FORCE_SIXEL", v),
-            None => std::env::remove_var("SLT_FORCE_SIXEL"),
-        }
-        match prev_iterm {
-            Some(v) => std::env::set_var("SLT_FORCE_ITERM", v),
-            None => std::env::remove_var("SLT_FORCE_ITERM"),
-        }
-        match prev_kitty {
-            Some(v) => std::env::set_var("SLT_FORCE_KITTY", v),
-            None => std::env::remove_var("SLT_FORCE_KITTY"),
-        }
-        match prev_tmux {
-            Some(v) => std::env::set_var("TMUX", v),
-            None => std::env::remove_var("TMUX"),
-        }
-        match prev_sty {
-            Some(v) => std::env::set_var("STY", v),
-            None => std::env::remove_var("STY"),
-        }
-    }
 }
 
 #[cfg(all(test, feature = "crossterm"))]

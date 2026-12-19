@@ -20,6 +20,7 @@ mod tests;
 
 /// Kind of a single line inside a diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DiffLineKind {
     /// Unchanged line present on both sides (` ` prefix).
     Context,
@@ -233,6 +234,7 @@ pub struct HunkId {
 
 /// Stored review decision for one hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum HunkDecision {
     /// Not reviewed yet.
     #[default]
@@ -246,6 +248,7 @@ pub enum HunkDecision {
 /// A review action reported once in [`DiffResponse::hunk_actions`] on the
 /// frame the decision changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HunkAction {
     /// The hunk was marked [`HunkDecision::Accepted`].
     Accept,
@@ -255,6 +258,7 @@ pub enum HunkAction {
 
 /// Diff layout passed to [`DiffView::layout`](crate::DiffView::layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum DiffLayout {
     /// One column with `+` / `-` markers and an old/new line-number gutter.
     #[default]

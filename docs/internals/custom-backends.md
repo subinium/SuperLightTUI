@@ -122,6 +122,10 @@ Think of it as the session object for the UI runtime, not as a cache you can thr
 - Rebuild the event list each frame in your outer loop.
 - Resize your backend buffer when your host environment changes size.
 - Stop when `frame()` returns `Ok(false)` after `ui.quit()`.
+- After each frame, take the lines the UI queued with `ui.static_log(..)`
+  using `AppState::take_static_log()` and print them wherever your backend
+  keeps scrollback, or drop them. Lines you never take are kept up to a
+  backlog of 10,000 and the oldest are discarded after that.
 
 `frame()` is intentionally synchronous and explicit.
 That makes it easy to embed inside terminals, browser loops, game loops, test harnesses, or remote rendering targets.

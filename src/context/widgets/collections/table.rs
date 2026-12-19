@@ -115,13 +115,19 @@ impl Context {
         if state.is_dirty() {
             state.recompute_widths();
         }
+        // `page` and `page_size` are public fields: shrinking the data or
+        // growing `page_size` can leave `page` past the last page, which
+        // rendered an empty body until enough PageUp presses caught up.
+        state.clamp_page();
 
         let old_selected = state.view_cursor();
         let old_sort_column = state.sort_column;
         let old_sort_ascending = state.sort_ascending;
         let old_page = state.page;
-        let old_filter = state.filter().to_string();
-        let old_multi = state.multi_selected.clone();
+        // Change detection without cloning: nothing in this call edits the
+        // filter, and the selection is compared by fingerprint instead of
+        // copying the whole set every frame.
+        let old_multi = state.selection_fingerprint();
 
         let focused = self.register_focusable();
         let (interaction_id, mut response) = self.begin_widget_interaction(focused);
@@ -141,8 +147,7 @@ impl Context {
             || state.sort_column != old_sort_column
             || state.sort_ascending != old_sort_ascending
             || state.page != old_page
-            || state.filter() != old_filter
-            || state.multi_selected != old_multi;
+            || state.selection_fingerprint() != old_multi;
         response
     }
 

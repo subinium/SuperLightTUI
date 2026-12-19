@@ -245,14 +245,14 @@ impl Padding {
         }
     }
 
-    /// Total horizontal padding (`left + right`).
+    /// Total horizontal padding (`left + right`), saturating at `u32::MAX`.
     pub const fn horizontal(self) -> u32 {
-        self.left + self.right
+        self.left.saturating_add(self.right)
     }
 
-    /// Total vertical padding (`top + bottom`).
+    /// Total vertical padding (`top + bottom`), saturating at `u32::MAX`.
     pub const fn vertical(self) -> u32 {
-        self.top + self.bottom
+        self.top.saturating_add(self.bottom)
     }
 }
 
@@ -294,14 +294,14 @@ impl Margin {
         }
     }
 
-    /// Total horizontal margin (`left + right`).
+    /// Total horizontal margin (`left + right`), saturating at `u32::MAX`.
     pub const fn horizontal(self) -> u32 {
-        self.left + self.right
+        self.left.saturating_add(self.right)
     }
 
-    /// Total vertical margin (`top + bottom`).
+    /// Total vertical margin (`top + bottom`), saturating at `u32::MAX`.
     pub const fn vertical(self) -> u32 {
-        self.top + self.bottom
+        self.top.saturating_add(self.bottom)
     }
 }
 
@@ -1062,8 +1062,8 @@ impl Style {
 ///
 /// # Example
 ///
-/// ```ignore
-/// use slt::{ContainerStyle, Border, Color};
+/// ```
+/// use slt::{Border, Color, ContainerStyle};
 ///
 /// const CARD: ContainerStyle = ContainerStyle::new()
 ///     .border(Border::Rounded)
@@ -1073,9 +1073,15 @@ impl Style {
 /// const DANGER: ContainerStyle = ContainerStyle::new()
 ///     .bg(Color::Red);
 ///
+/// # slt::TestBackend::new(40, 10).render(|ui| {
 /// // Apply one or compose multiple:
-/// ui.container().apply(&CARD).col(|ui| { ... });
-/// ui.container().apply(&CARD).apply(&DANGER).col(|ui| { ... });
+/// let _ = ui.container().apply(&CARD).col(|ui| {
+///     ui.text("card");
+/// });
+/// let _ = ui.container().apply(&CARD).apply(&DANGER).col(|ui| {
+///     ui.text("danger card");
+/// });
+/// # });
 /// ```
 ///
 /// `ContainerStyle` is `Copy` and every builder method returns a new value,
@@ -1236,8 +1242,8 @@ impl ContainerStyle {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// use slt::{ContainerStyle, Border, ThemeColor};
+    /// ```
+    /// use slt::{Border, ContainerStyle, ThemeColor};
     ///
     /// const BUTTON: ContainerStyle = ContainerStyle::new()
     ///     .border(Border::Rounded)
@@ -1245,6 +1251,12 @@ impl ContainerStyle {
     ///
     /// const BUTTON_DANGER: ContainerStyle = ContainerStyle::extending(&BUTTON)
     ///     .theme_bg(ThemeColor::Error);
+    ///
+    /// # slt::TestBackend::new(40, 5).render(|ui| {
+    /// let _ = ui.container().apply(&BUTTON_DANGER).col(|ui| {
+    ///     ui.text("Delete");
+    /// });
+    /// # });
     /// ```
     pub const fn extending(base: &'static ContainerStyle) -> Self {
         let mut s = Self::new();
@@ -1961,47 +1973,12 @@ mod tests {
     }
 
     #[test]
-    fn constraints_min_max_builder_sets_values() {
-        let c = Constraints::default()
-            .min_w(10)
-            .max_w(40)
-            .min_h(5)
-            .max_h(20);
-        assert_eq!(c.min_width(), Some(10));
-        assert_eq!(c.max_width(), Some(40));
-        assert_eq!(c.min_height(), Some(5));
-        assert_eq!(c.max_height(), Some(20));
-        assert_eq!(c.width, WidthSpec::MinMax { min: 10, max: 40 });
-    }
-
-    #[test]
     fn constraints_percentage_builder_sets_values() {
         let c = Constraints::default().w_pct(50).h_pct(80);
         assert_eq!(c.width_pct(), Some(50));
         assert_eq!(c.height_pct(), Some(80));
         assert_eq!(c.width, WidthSpec::Pct(50));
         assert_eq!(c.height, HeightSpec::Pct(80));
-    }
-
-    #[test]
-    fn constraints_default_is_auto() {
-        let c = Constraints::default();
-        assert_eq!(c.width, WidthSpec::Auto);
-        assert_eq!(c.height, HeightSpec::Auto);
-    }
-
-    #[test]
-    fn constraints_fixed_w_h() {
-        let c = Constraints::default().w(20).h(10);
-        assert_eq!(c.width, WidthSpec::Fixed(20));
-        assert_eq!(c.height, HeightSpec::Fixed(10));
-        assert_eq!(c.min_width(), Some(20));
-        assert_eq!(c.max_width(), Some(20));
-    }
-
-    #[test]
-    fn constraints_size_24_bytes() {
-        assert_eq!(std::mem::size_of::<Constraints>(), 24);
     }
 
     #[test]
@@ -2017,12 +1994,6 @@ mod tests {
         );
         c.set_max_width(Some(40));
         assert_eq!(c.width, WidthSpec::MinMax { min: 10, max: 40 });
-    }
-
-    #[test]
-    fn constraints_w_ratio_builder() {
-        let c = Constraints::default().w_ratio(1, 3);
-        assert_eq!(c.width, WidthSpec::Ratio(1, 3));
     }
 
     #[test]

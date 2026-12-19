@@ -426,17 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn sixel_image_on_test_backend_does_not_panic() {
-        let rgba = vec![
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ];
-        let mut tb = TestBackend::new(20, 4);
-        tb.render(|ui| {
-            let _ = ui.sixel_image(&rgba, 2, 2, 20, 2);
-        });
-    }
-
-    #[test]
     fn sixel_image_on_test_backend_renders_fallback() {
         // Issue #264: a headless backend has no real TTY, so the probe never
         // runs and `capabilities()` returns the conservative default. The

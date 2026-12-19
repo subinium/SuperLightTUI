@@ -111,6 +111,9 @@ typos
 bash scripts/api_audit.sh --strict
 python3 scripts/check_doc_examples.py   # compiles every maintained doc snippet, warnings denied
 
+# 7b. Rustdoc builds without warnings (broken intra-doc links fail)
+RUSTDOCFLAGS="-D warnings" cargo doc -p superlighttui --all-features --no-deps
+
 # 8. No-default-features (catches missing #[cfg] gates)
 cargo check -p superlighttui --no-default-features
 
@@ -133,15 +136,25 @@ cargo deny check
 | Format | `cargo fmt -- --check` | Yes |
 | Check (MSRV 1.88) | `cargo check --features async,serde` (toolchain 1.88) | Yes |
 | Clippy | `cargo clippy --all-features --all-targets -- -D warnings` (includes examples, benches, and `missing_docs`) | Yes |
-| Test | `cargo test --all-features` | Yes |
+| Docs (stable) | `RUSTDOCFLAGS="-D warnings" cargo doc -p superlighttui --all-features --no-deps` | Yes |
+| Docs (docs.rs) | The same on nightly with `--cfg docsrs`, as docs.rs builds it | No (advisory) |
+| Test | `cargo test --all-features`, then `cargo test -p slt-wasm` and `cargo test --manifest-path bench/ratatui-compare/Cargo.toml` (crates outside the default workspace member) and the runtime-abort PTY cases | Yes |
 | Typos | `typos` | Yes |
-| API Audit | `bash scripts/api_audit.sh --strict` + `python3 scripts/check_doc_examples.py` | Yes |
+| API Audit | `bash scripts/api_audit.sh --strict` + `python3 scripts/check_doc_examples.py` + `python3 -m unittest discover -s scripts -p 'smoke_*_test.py'` (release smoke script tests) | Yes |
 | Check (WASM) | `cargo check -p slt-wasm --target wasm32-unknown-unknown` | No (removed from CI while WASM is deferred; run locally before touching `crates/slt-wasm`) |
 | Feature Combinations | `cargo hack check --each-feature --no-dev-deps` (includes the no-default build) | Yes |
 | Audit | `cargo audit` | Yes |
-| Deny Check | `cargo deny check bans licenses sources` and `cargo deny check advisories` | Yes (advisories soft) |
+| Deny Check | `cargo deny check bans licenses sources` and `cargo deny check advisories` (`deny.toml` checks the all-features graph) | Yes (advisories soft) |
 | Semver Check | `cargo-semver-checks` | No (soft) |
 | VHS Gallery | Render and upload gallery artifacts on pushes to `main` | No (soft) |
+
+CI also runs every Monday (`schedule`) so a new advisory or a toolchain
+regression shows up without waiting for a push, and on demand
+(`workflow_dispatch`). `.github/dependabot.yml` opens grouped monthly update
+PRs for GitHub Actions and Cargo; it deliberately skips the three
+dependencies that are held back (`tree-sitter-highlight` and `notify` need a
+newer Rust than the MSRV, `signal-hook` 0.4 would duplicate the 0.3 that
+`crossterm` uses).
 
 ### Pre-PR Additional Gate
 Before creating a PR, wait for CI to pass on the pushed branch:

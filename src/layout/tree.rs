@@ -642,12 +642,12 @@ impl LayoutNode {
     }
 
     fn constrain_outer_height(&self, height: u32) -> u32 {
-        height
-            .clamp(
-                self.constraints.min_height().unwrap_or(0),
-                self.constraints.max_height().unwrap_or(u32::MAX),
-            )
-            .saturating_add(self.margin_vertical())
+        clamp_constrained(
+            height,
+            self.constraints.min_height().unwrap_or(0),
+            self.constraints.max_height().unwrap_or(u32::MAX),
+        )
+        .saturating_add(self.margin_vertical())
     }
 
     pub(crate) fn ensure_wrapped_for_width(&mut self, available_width: u32) -> u32 {
@@ -684,12 +684,11 @@ impl LayoutNode {
     }
 
     pub(crate) fn min_height_for_width(&mut self, available_width: u32) -> u32 {
-        let width = available_width
-            .saturating_sub(self.margin_horizontal())
-            .clamp(
-                self.constraints.min_width().unwrap_or(0),
-                self.constraints.max_width().unwrap_or(u32::MAX),
-            );
+        let width = clamp_constrained(
+            available_width.saturating_sub(self.margin_horizontal()),
+            self.constraints.min_width().unwrap_or(0),
+            self.constraints.max_width().unwrap_or(u32::MAX),
+        );
         if matches!(self.kind, NodeKind::Text) && self.wrap {
             let lines = self.ensure_wrapped_for_width(width);
             return self.constrain_outer_height(lines);
@@ -1563,6 +1562,7 @@ fn build_children(
                 url,
                 style,
                 wrap,
+                truncate,
                 margin,
                 constraints,
             } => {
@@ -1572,7 +1572,7 @@ fn build_children(
                     style,
                     0,
                     Align::Start,
-                    (None, wrap, false),
+                    (None, wrap, truncate),
                     margin,
                     constraints,
                 );

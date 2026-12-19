@@ -40,6 +40,42 @@ fn static_output_clear_resets_all_buffers() {
     assert!(output.drain_new().is_empty());
 }
 
+/// Every printed line used to be retained for the life of the value, and a
+/// running `run_static` loop holds the `&mut StaticOutput`, so `clear` could
+/// not be called: continuous logging grew without bound.
+#[test]
+fn static_output_history_limit_bounds_what_is_retained() {
+    let mut output = StaticOutput::new().with_history_limit(3);
+    assert_eq!(output.history_limit(), Some(3));
+    for index in 0..10_000 {
+        output.println(format!("line {index}"));
+        assert!(output.lines().len() <= 3);
+    }
+    assert_eq!(output.lines(), ["line 9997", "line 9998", "line 9999"]);
+    // The limit bounds memory only: every line is still handed to the
+    // terminal exactly once.
+    assert_eq!(output.drain_new().len(), 10_000);
+
+    // Lowering the limit drops the oldest lines at once.
+    output.set_history_limit(Some(1));
+    assert_eq!(output.lines(), ["line 9999"]);
+
+    // Zero retains nothing but still prints.
+    let mut output = StaticOutput::new().with_history_limit(0);
+    output.println("shown, not kept");
+    assert!(output.lines().is_empty());
+    assert_eq!(output.drain_new(), ["shown, not kept"]);
+
+    // No limit: everything is kept, as before.
+    let mut output = StaticOutput::new();
+    for index in 0..100 {
+        output.println(format!("line {index}"));
+    }
+    assert_eq!(output.lines().len(), 100);
+    output.set_history_limit(None);
+    assert_eq!(output.history_limit(), None);
+}
+
 #[test]
 fn form_field_default_values() {
     let field = FormField::default();
@@ -388,6 +424,51 @@ fn calendar_prev_next_month_handles_year_boundary() {
 
     state.next_month();
     assert_eq!((state.year, state.month), (2024, 1));
+}
+
+#[test]
+fn calendar_month_navigation_tolerates_out_of_range_public_month() {
+    // `month` is a public field: 0 used to underflow in `prev_month`.
+    let mut state = CalendarState::from_ym(2024, 5);
+    state.month = 0;
+    state.prev_month();
+    assert_eq!((state.year, state.month), (2023, 12));
+
+    let mut state = CalendarState::from_ym(2024, 5);
+    state.month = 99;
+    state.next_month();
+    assert_eq!((state.year, state.month), (2025, 1));
+
+    let mut state = CalendarState::from_ym(2024, 5);
+    state.month = 0;
+    state.next_month();
+    assert_eq!((state.year, state.month), (2024, 2));
+}
+
+#[test]
+fn split_pane_ratio_clamp_never_panics_on_public_field_values() {
+    // `f64::clamp` panics on inverted or NaN bounds, and both fields are public.
+    let mut state = SplitPaneState::new(0.5);
+    state.min_ratio = 0.6;
+    state.set_ratio(0.9);
+    assert_eq!(state.ratio, 0.5);
+
+    state.min_ratio = f64::NAN;
+    state.set_ratio(0.95);
+    assert_eq!(state.ratio, 0.9);
+
+    state.min_ratio = -3.0;
+    state.set_ratio(2.0);
+    assert_eq!(state.ratio, 1.0);
+
+    state.min_ratio = 0.1;
+    state.set_ratio(f64::NAN);
+    assert_eq!(state.ratio, 0.5);
+
+    let state = SplitPaneState::new(0.5).with_min_ratio(f64::NAN);
+    assert_eq!(state.min_ratio, 0.10);
+    let state = SplitPaneState::new(0.5).with_min_ratio(f64::INFINITY);
+    assert_eq!(state.min_ratio, 0.10);
 }
 
 #[test]

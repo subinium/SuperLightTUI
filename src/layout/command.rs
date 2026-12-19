@@ -108,6 +108,7 @@ pub(crate) enum Command {
         url: String,
         style: Style,
         wrap: bool,
+        truncate: bool,
         margin: Margin,
         constraints: Constraints,
     },

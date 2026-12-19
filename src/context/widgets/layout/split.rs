@@ -129,7 +129,7 @@ impl Context {
         );
 
         let theme = self.theme;
-        let ratio = state.ratio.clamp(state.min_ratio, 1.0 - state.min_ratio);
+        let ratio = state.clamp_ratio(state.ratio);
         let left_grow = ((ratio * RATIO_GROW_SCALE).round() as u16).max(1);
         let right_grow = (((1.0 - ratio) * RATIO_GROW_SCALE).round() as u16).max(1);
 

@@ -16,6 +16,7 @@ use crate::style::Color;
 /// Create from an [`image::DynamicImage`] with [`HalfBlockImage::from_dynamic`]
 /// (requires `image` feature), or construct manually from raw RGB data with
 /// [`HalfBlockImage::from_rgb`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct HalfBlockImage {
     /// Width in terminal columns.
     pub width: u32,

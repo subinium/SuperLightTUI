@@ -27,7 +27,24 @@ use crate::style::{Style, Theme};
 ))]
 use crate::style::SyntaxPalette;
 
-type HighlightedLines = Vec<Vec<(String, Style)>>;
+pub(crate) type HighlightedLines = Vec<Vec<(String, Style)>>;
+
+/// Heap bytes a highlighted block keeps alive: the line table, each line's
+/// segment array and every segment's text.
+///
+/// A segment costs its `(String, Style)` slot plus a separate text
+/// allocation, so highlighted output is several times larger than the source
+/// it was made from. Caches that retain it must budget by this number.
+pub(crate) fn highlighted_heap_bytes(lines: &HighlightedLines) -> usize {
+    let line_table = lines.capacity() * std::mem::size_of::<Vec<(String, Style)>>();
+    lines.iter().fold(line_table, |bytes, line| {
+        let segments = line.capacity() * std::mem::size_of::<(String, Style)>();
+        line.iter()
+            .fold(bytes.saturating_add(segments), |bytes, (text, _)| {
+                bytes.saturating_add(text.capacity())
+            })
+    })
+}
 
 /// Ordered list of tree-sitter highlight capture names.
 ///
@@ -625,11 +642,58 @@ struct SyntaxCacheEntry {
     feature = "syntax-html",
     feature = "syntax-yaml",
 ))]
-#[derive(Default)]
 struct SyntaxCache {
     entries: std::collections::VecDeque<SyntaxCacheEntry>,
-    source_bytes: usize,
+    /// Sum of [`SyntaxCacheEntry::retained_bytes`] over `entries`.
+    retained_bytes: usize,
 }
+
+#[cfg(any(
+    feature = "syntax-rust",
+    feature = "syntax-python",
+    feature = "syntax-javascript",
+    feature = "syntax-typescript",
+    feature = "syntax-go",
+    feature = "syntax-bash",
+    feature = "syntax-json",
+    feature = "syntax-toml",
+    feature = "syntax-c",
+    feature = "syntax-cpp",
+    feature = "syntax-java",
+    feature = "syntax-ruby",
+    feature = "syntax-css",
+    feature = "syntax-html",
+    feature = "syntax-yaml",
+))]
+impl SyntaxCacheEntry {
+    /// Everything this entry keeps alive: the source kept for exact
+    /// comparison, the language tag and the highlighted lines.
+    fn retained_bytes(&self) -> usize {
+        self.code
+            .len()
+            .saturating_add(self.lang.len())
+            .saturating_add(highlighted_heap_bytes(&self.lines))
+    }
+}
+
+#[cfg(any(
+    feature = "syntax-rust",
+    feature = "syntax-python",
+    feature = "syntax-javascript",
+    feature = "syntax-typescript",
+    feature = "syntax-go",
+    feature = "syntax-bash",
+    feature = "syntax-json",
+    feature = "syntax-toml",
+    feature = "syntax-c",
+    feature = "syntax-cpp",
+    feature = "syntax-java",
+    feature = "syntax-ruby",
+    feature = "syntax-css",
+    feature = "syntax-html",
+    feature = "syntax-yaml",
+))]
+static SYNTAX_CACHE: std::sync::Mutex<SyntaxCache> = std::sync::Mutex::new(SyntaxCache::new());
 
 #[cfg(any(
     feature = "syntax-rust",
@@ -650,7 +714,23 @@ struct SyntaxCache {
 ))]
 impl SyntaxCache {
     const MAX_ENTRIES: usize = 64;
-    const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+    /// Budget for everything the cache retains, highlighted lines included.
+    ///
+    /// Counting source bytes alone made the bound meaningless: highlighted
+    /// output is roughly ten times the size of its source, so a "2 MiB"
+    /// cache could hold far more than that.
+    const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+
+    const fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            retained_bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
 
     fn get(
         &mut self,
@@ -672,21 +752,19 @@ impl SyntaxCache {
     }
 
     fn insert(&mut self, entry: SyntaxCacheEntry) {
-        let source_bytes = entry.code.len().saturating_add(entry.lang.len());
-        if source_bytes > Self::MAX_SOURCE_BYTES {
+        let retained = entry.retained_bytes();
+        if retained > Self::MAX_RETAINED_BYTES {
             return;
         }
         while self.entries.len() >= Self::MAX_ENTRIES
-            || self.source_bytes.saturating_add(source_bytes) > Self::MAX_SOURCE_BYTES
+            || self.retained_bytes.saturating_add(retained) > Self::MAX_RETAINED_BYTES
         {
             let Some(evicted) = self.entries.pop_front() else {
                 break;
             };
-            self.source_bytes = self
-                .source_bytes
-                .saturating_sub(evicted.code.len().saturating_add(evicted.lang.len()));
+            self.retained_bytes = self.retained_bytes.saturating_sub(evicted.retained_bytes());
         }
-        self.source_bytes = self.source_bytes.saturating_add(source_bytes);
+        self.retained_bytes = self.retained_bytes.saturating_add(retained);
         self.entries.push_back(entry);
     }
 }
@@ -704,8 +782,14 @@ impl SyntaxCache {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// # #[cfg(feature = "syntax-rust")]
+/// # {
+/// let theme = slt::Theme::dark();
 /// let lines = slt::syntax::highlight_code("let x = 1;", "rust", &theme);
+/// // One entry per source line, each a run of `(text, style)` spans.
+/// assert_eq!(lines.map(|lines| lines.len()), Some(1));
+/// # }
 /// ```
 #[cfg(any(
     feature = "syntax-rust",
@@ -845,9 +929,7 @@ pub(crate) fn highlight_code_cached(
     ))]
     {
         use std::hash::{Hash, Hasher};
-        use std::sync::{Mutex, OnceLock};
 
-        static CACHE: OnceLock<Mutex<SyntaxCache>> = OnceLock::new();
         const MAX_CACHEABLE_CODE_BYTES: usize = 256 * 1024;
 
         let theme_key = SyntaxThemeKey {
@@ -860,8 +942,7 @@ pub(crate) fn highlight_code_cached(
         let content_hash = hasher.finish();
 
         if code.len() <= MAX_CACHEABLE_CODE_BYTES {
-            let cache = CACHE.get_or_init(|| Mutex::new(SyntaxCache::default()));
-            let mut cache = cache
+            let mut cache = SYNTAX_CACHE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(lines) = cache.get(content_hash, code, lang, theme_key) {
@@ -871,8 +952,7 @@ pub(crate) fn highlight_code_cached(
 
         let lines = std::sync::Arc::new(highlight_code_uncached(code, lang, theme)?);
         if code.len() <= MAX_CACHEABLE_CODE_BYTES {
-            let cache = CACHE.get_or_init(|| Mutex::new(SyntaxCache::default()));
-            let mut cache = cache
+            let mut cache = SYNTAX_CACHE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.insert(SyntaxCacheEntry {
@@ -907,6 +987,53 @@ pub(crate) fn highlight_code_cached(
         let _ = (code, lang, theme);
         None
     }
+}
+
+/// Release every highlighted block the shared highlight cache holds.
+///
+/// [`highlight_code`], [`Context::code_block`](crate::Context::code_block),
+/// [`Context::markdown`](crate::Context::markdown) and the diff view keep
+/// their most recent results (at most 64 blocks or 16 MiB of source plus
+/// highlighted output) so an unchanged frame does not run tree-sitter again.
+/// Old entries are replaced only as new code is highlighted, so the cache
+/// stays as large as it last grew for the rest of the process. Call this
+/// after closing a view that showed a lot of code to give the memory back;
+/// the next highlight simply runs again. Does nothing when no `syntax-*`
+/// feature is enabled.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "syntax-rust")]
+/// # {
+/// let theme = slt::Theme::dark();
+/// let _ = slt::syntax::highlight_code("let x = 1;", "rust", &theme);
+/// # }
+/// // A view that showed a lot of code was just closed.
+/// slt::syntax::clear_highlight_cache();
+/// ```
+pub fn clear_highlight_cache() {
+    #[cfg(any(
+        feature = "syntax-rust",
+        feature = "syntax-python",
+        feature = "syntax-javascript",
+        feature = "syntax-typescript",
+        feature = "syntax-go",
+        feature = "syntax-bash",
+        feature = "syntax-json",
+        feature = "syntax-toml",
+        feature = "syntax-c",
+        feature = "syntax-cpp",
+        feature = "syntax-java",
+        feature = "syntax-ruby",
+        feature = "syntax-css",
+        feature = "syntax-html",
+        feature = "syntax-yaml",
+    ))]
+    SYNTAX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 /// Issue #466: highlight `code` without touching the shared preparation
@@ -1370,7 +1497,7 @@ mod tests {
             "cached".to_string(),
             Style::new().fg(theme.text),
         )]]);
-        let mut cache = SyntaxCache::default();
+        let mut cache = SyntaxCache::new();
         cache.insert(SyntaxCacheEntry {
             content_hash: 7,
             code: "probe".into(),
@@ -1381,6 +1508,83 @@ mod tests {
 
         let cached = cache.get(7, "probe", "rust", theme_key).unwrap();
         assert!(std::sync::Arc::ptr_eq(&lines, &cached));
+    }
+
+    /// Counting source bytes alone would leave entries with little source
+    /// and a lot of highlighted output effectively unbounded.
+    #[cfg(feature = "syntax-rust")]
+    #[test]
+    fn syntax_cache_budget_counts_the_highlighted_lines_it_retains() {
+        let theme = Theme::dark();
+        let theme_key = SyntaxThemeKey {
+            text: theme.text,
+            text_dim: theme.text_dim,
+            syntax: theme.syntax,
+        };
+        // 1 MiB of highlighted text behind a 5-byte source.
+        let block = |hash: u64| SyntaxCacheEntry {
+            content_hash: hash,
+            code: "probe".into(),
+            lang: "rust".into(),
+            theme: theme_key,
+            lines: std::sync::Arc::new(vec![vec![("x".repeat(1024 * 1024), Style::new())]]),
+        };
+        let one = block(0).retained_bytes();
+        assert!(one >= 1024 * 1024, "highlighted text is counted: {one}");
+
+        let mut cache = SyntaxCache::new();
+        for hash in 0..SyntaxCache::MAX_ENTRIES as u64 {
+            cache.insert(block(hash));
+        }
+        let actual: usize = cache
+            .entries
+            .iter()
+            .map(SyntaxCacheEntry::retained_bytes)
+            .sum();
+        assert_eq!(cache.retained_bytes, actual);
+        assert!(
+            actual <= SyntaxCache::MAX_RETAINED_BYTES,
+            "retains {actual} bytes, budget {}",
+            SyntaxCache::MAX_RETAINED_BYTES
+        );
+        assert_eq!(cache.entries.len(), SyntaxCache::MAX_RETAINED_BYTES / one);
+        // The newest entries are the ones kept.
+        let newest = SyntaxCache::MAX_ENTRIES as u64 - 1;
+        assert!(cache.get(newest, "probe", "rust", theme_key).is_some());
+        assert!(cache.get(0, "probe", "rust", theme_key).is_none());
+
+        cache.clear();
+        assert_eq!((cache.entries.len(), cache.retained_bytes), (0, 0));
+    }
+
+    #[cfg(feature = "syntax-rust")]
+    #[test]
+    fn clear_highlight_cache_drops_the_shared_results() {
+        let theme = Theme::dark();
+        let code = "fn clear_highlight_cache_probe() -> u8 { 42 }";
+        let lines = highlight_code_cached(code, "rust", &theme).unwrap();
+        clear_highlight_cache();
+        // Only this test still holds the result: the cache let go of it.
+        assert_eq!(std::sync::Arc::strong_count(&lines), 1);
+        let again = highlight_code_cached(code, "rust", &theme).unwrap();
+        assert_eq!(lines.as_ref(), again.as_ref());
+    }
+
+    #[test]
+    fn highlighted_heap_bytes_counts_tables_slots_and_text() {
+        let lines: HighlightedLines = vec![
+            vec![
+                ("let".to_string(), Style::new()),
+                (" x".to_string(), Style::new()),
+            ],
+            Vec::new(),
+        ];
+        let slot = std::mem::size_of::<(String, Style)>();
+        let row = std::mem::size_of::<Vec<(String, Style)>>();
+        assert_eq!(
+            highlighted_heap_bytes(&lines),
+            lines.capacity() * row + lines[0].capacity() * slot + 3 + 2
+        );
     }
 
     /// Regression test for issue #113:

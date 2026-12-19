@@ -478,7 +478,13 @@ impl std::str::FromStr for Color {
         let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
 
         if matches!(hex.len(), 3 | 6) && !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(ColorParseError::InvalidHexDigit);
+            // Without the `#` this is just a name nobody defined ("purple",
+            // "tan"), not a malformed hex token.
+            return Err(if had_hash {
+                ColorParseError::InvalidHexDigit
+            } else {
+                ColorParseError::Unknown
+            });
         }
 
         match hex.len() {
@@ -1085,33 +1091,68 @@ mod color_resolve_tests {
     }
 }
 
+/// Levels of one axis of the xterm 6x6x6 color cube (palette 16..=231).
+const ANSI256_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+/// Index of the cube level nearest to one 8-bit channel value.
+///
+/// The levels are not evenly spaced (0, 95, then steps of 40), so the first
+/// two buckets need their own midpoints: 48 separates 0 from 95 and 115
+/// separates 95 from 135.
+const fn ansi256_cube_index(value: u8) -> u8 {
+    if value < 48 {
+        0
+    } else if value < 115 {
+        1
+    } else {
+        (value - 35) / 40
+    }
+}
+
+const fn squared_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+    let dr = a.0.abs_diff(b.0) as u32;
+    let dg = a.1.abs_diff(b.1) as u32;
+    let db = a.2.abs_diff(b.2) as u32;
+    dr * dr + dg * dg + db * db
+}
+
+/// Nearest xterm 256-color palette entry for an RGB color.
+///
+/// Considers both the 6x6x6 cube (16..=231) and the 24-step grey ramp
+/// (232..=255, values 8, 18, ..., 238) and returns whichever is closer. Dark
+/// and near-grey colors usually land on the ramp: the cube has nothing
+/// between 0 and 95 on any axis, so theme surfaces such as `(49, 50, 68)`
+/// would otherwise collapse to black.
 fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
-    if r == g && g == b {
-        if r < 8 {
-            return 16;
-        }
-        if r >= 248 {
-            return 231;
-        }
-        return 232 + (((r as u16 - 8) * 24 / 240) as u8);
+    let (ri, gi, bi) = (
+        ansi256_cube_index(r),
+        ansi256_cube_index(g),
+        ansi256_cube_index(b),
+    );
+    let cube = (
+        ANSI256_CUBE_LEVELS[ri as usize],
+        ANSI256_CUBE_LEVELS[gi as usize],
+        ANSI256_CUBE_LEVELS[bi as usize],
+    );
+    let cube_index = 16 + 36 * ri + 6 * gi + bi;
+    if cube == (r, g, b) {
+        return cube_index;
     }
 
-    let ri = if r < 48 {
-        0
+    let average = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+    // Ramp step `i` is the grey `8 + 10 * i`; round to the nearest step.
+    let grey_index = if average > 238 {
+        23
     } else {
-        ((r as u16 - 35) / 40) as u8
+        (average.saturating_sub(3) / 10) as u8
     };
-    let gi = if g < 48 {
-        0
+    let grey = 8 + 10 * grey_index;
+
+    if squared_distance((grey, grey, grey), (r, g, b)) < squared_distance(cube, (r, g, b)) {
+        232 + grey_index
     } else {
-        ((g as u16 - 35) / 40) as u8
-    };
-    let bi = if b < 48 {
-        0
-    } else {
-        ((b as u16 - 35) / 40) as u8
-    };
-    16 + 36 * ri.min(5) + 6 * gi.min(5) + bi.min(5)
+        cube_index
+    }
 }
 
 fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Color {
@@ -1319,6 +1360,60 @@ mod tests {
         );
     }
 
+    /// The xterm palette entry for an index in `16..=255`.
+    fn ansi256_rgb(index: u8) -> (u8, u8, u8) {
+        if index >= 232 {
+            let grey = 8 + 10 * (index - 232);
+            (grey, grey, grey)
+        } else {
+            let cube = index - 16;
+            let level = |i: u8| ANSI256_CUBE_LEVELS[i as usize];
+            (level(cube / 36), level(cube / 6 % 6), level(cube % 6))
+        }
+    }
+
+    /// Dark and near-grey colors used to collapse to black or to an unrelated
+    /// hue: channel values 48..=74 fell to cube level 0 and the grey ramp was
+    /// only used for exact greys.
+    #[test]
+    fn rgb_to_ansi256_keeps_dark_and_near_grey_colors_apart() {
+        for (rgb, expected) in [
+            ((74, 74, 75), 239), // near-grey, was 17 (navy)
+            ((49, 50, 68), 237), // Catppuccin surface, was 16 (black)
+            ((60, 56, 54), 237), // Gruvbox surface, was 16
+            ((69, 72, 72), 238), // was 16
+            ((8, 8, 8), 232),
+            ((0, 0, 0), 16),
+            ((255, 255, 255), 231),
+            ((95, 135, 175), 67), // exact cube entry
+            ((255, 0, 0), 196),
+        ] {
+            assert_eq!(rgb_to_ansi256(rgb.0, rgb.1, rgb.2), expected, "{rgb:?}");
+        }
+    }
+
+    /// The result is the nearest entry of the whole 16..=255 palette. Sampled
+    /// on a grid that still covers every cube-level and grey-step boundary.
+    #[test]
+    fn rgb_to_ansi256_returns_the_nearest_palette_entry() {
+        let palette: Vec<(u8, u8, u8)> = (16u8..=255).map(ansi256_rgb).collect();
+        for r in (0u8..=255).step_by(5) {
+            for g in (0u8..=255).step_by(5) {
+                for b in (0u8..=255).step_by(5) {
+                    let got = rgb_to_ansi256(r, g, b);
+                    assert!(got >= 16, "({r},{g},{b}) -> {got}");
+                    let got_distance = squared_distance(ansi256_rgb(got), (r, g, b));
+                    let best = palette
+                        .iter()
+                        .map(|&entry| squared_distance(entry, (r, g, b)))
+                        .min()
+                        .unwrap_or(u32::MAX);
+                    assert_eq!(got_distance, best, "({r},{g},{b}) -> {got}");
+                }
+            }
+        }
+    }
+
     // --- regression: issue #105 WCAG luminance sRGB gamma ---
 
     #[test]
@@ -1447,6 +1542,15 @@ mod tests {
             ColorParseError::Unknown
         );
         assert_eq!(Color::from_str("").unwrap_err(), ColorParseError::Unknown);
+        // An undefined name that happens to be 3 or 6 letters long is still
+        // an unknown name, not a malformed hex token.
+        for name in ["purple", "orange", "violet", "tan"] {
+            assert_eq!(
+                Color::from_str(name).unwrap_err(),
+                ColorParseError::Unknown,
+                "{name}"
+            );
+        }
     }
 
     #[test]

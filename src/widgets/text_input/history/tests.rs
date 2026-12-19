@@ -322,17 +322,30 @@ proptest! {
                 }
                 Step::Cursor(c) => cursor = *c,
                 Step::Undo => {
-                    let got = history.undo(&mut lines, meta(cursor));
+                    let before = lines.clone();
+                    let mut baseline = EditBaseline::default();
+                    baseline.begin();
+                    let got = history.undo(&mut lines, meta(cursor), &mut |lines, rows| {
+                        baseline.touch(lines, rows);
+                    });
                     let want = reference.undo(&mut ref_lines, meta(cursor));
                     prop_assert_eq!(got, want);
+                    // Every row the undo replaced was announced first.
+                    prop_assert_eq!(baseline.finish(&lines), lines != before);
                     if let Some(m) = got {
                         cursor = m.cursor_row * 1000 + m.cursor_col;
                     }
                 }
                 Step::Redo => {
-                    let got = history.redo(&mut lines);
+                    let before = lines.clone();
+                    let mut baseline = EditBaseline::default();
+                    baseline.begin();
+                    let got = history.redo(&mut lines, &mut |lines, rows| {
+                        baseline.touch(lines, rows);
+                    });
                     let want = reference.redo(&mut ref_lines);
                     prop_assert_eq!(got, want);
+                    prop_assert_eq!(baseline.finish(&lines), lines != before);
                     if let Some(m) = got {
                         cursor = m.cursor_row * 1000 + m.cursor_col;
                     }
@@ -419,12 +432,14 @@ fn textarea_history_memory_scales_with_edit_size() {
     // Every step still undoes exactly.
     let mut expected = lines.clone();
     for i in (50..150).rev() {
-        history.undo(&mut lines, meta(0)).expect("undo step");
+        history
+            .undo(&mut lines, meta(0), &mut |_, _| {})
+            .expect("undo step");
         let row = (i * 97) % expected.len();
         expected[row].remove(3);
         assert_eq!(lines, expected);
     }
-    assert!(history.undo(&mut lines, meta(0)).is_none());
+    assert!(history.undo(&mut lines, meta(0), &mut |_, _| {}).is_none());
 }
 
 /// Typing into one huge line records the typed bytes, not the line.
@@ -470,10 +485,10 @@ fn byte_budget_evicts_oldest_and_keeps_newest() {
     assert_eq!(history.len(), 3);
     assert!(history.bytes() <= 50_000);
     for _ in 0..3 {
-        assert!(history.undo(&mut lines, meta(0)).is_some());
+        assert!(history.undo(&mut lines, meta(0), &mut |_, _| {}).is_some());
     }
     assert_eq!(lines.len(), 8, "only the three newest steps are undoable");
-    assert!(history.undo(&mut lines, meta(0)).is_none());
+    assert!(history.undo(&mut lines, meta(0), &mut |_, _| {}).is_none());
 
     // A single step larger than the budget is still recorded.
     let mut history = TextareaHistory::new(100);
@@ -484,7 +499,7 @@ fn byte_budget_evicts_oldest_and_keeps_newest() {
     history.push(&lines, meta(1));
     lines[0].clear();
     assert_eq!(history.len(), 1);
-    assert!(history.undo(&mut lines, meta(2)).is_some());
+    assert!(history.undo(&mut lines, meta(2), &mut |_, _| {}).is_some());
     assert_eq!(lines, vec!["q".repeat(1_000)]);
 }
 
@@ -498,14 +513,14 @@ fn external_mutation_after_undo_restores_recorded_states() {
     lines[0].push_str(" two");
     history.push(&lines, meta(1));
     lines[0].push_str(" three");
-    history.undo(&mut lines, meta(2));
+    history.undo(&mut lines, meta(2), &mut |_, _| {});
     assert_eq!(lines, vec!["one two"]);
     lines = vec!["app".into(), "rewrote".into(), "it".into()];
-    history.undo(&mut lines, meta(0));
+    history.undo(&mut lines, meta(0), &mut |_, _| {});
     assert_eq!(lines, vec!["one"]);
     lines.push("again".into());
-    history.redo(&mut lines);
+    history.redo(&mut lines, &mut |_, _| {});
     assert_eq!(lines, vec!["one two"]);
-    history.redo(&mut lines);
+    history.redo(&mut lines, &mut |_, _| {});
     assert_eq!(lines, vec!["one two three"]);
 }

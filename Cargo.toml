@@ -26,12 +26,11 @@ private_intra_doc_links = "warn"
 
 [package]
 name = "superlighttui"
-version = "0.26.2"
+version = "0.27.0"
 edition = "2024"
 description = "Super Light TUI - A lightweight, ergonomic terminal UI library"
 license = "MIT"
 repository = "https://github.com/subinium/SuperLightTUI"
-homepage = "https://github.com/subinium/SuperLightTUI"
 documentation = "https://docs.rs/superlighttui"
 readme = "README.md"
 keywords = ["tui", "terminal", "cli", "ui", "immediate-mode"]
@@ -56,6 +55,8 @@ exclude = [
     "tests/",
     "deny.toml",
     "_typos.toml",
+    "clippy.toml",
+    "proptest-regressions/",
     "*.tape",
     ".gitignore",
 ]
@@ -93,7 +94,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 compact_str = { version = "0.10", default-features = false }
 unicode-bidi = { version = "0.3", optional = true }
 flate2 = { version = "1", optional = true }
-qrcode = { version = "0.14", optional = true, default-features = false }
+qrcode = { version = "0.15", optional = true, default-features = false }
 # Pinned to 0.26: tree-sitter-highlight 0.27 (and tree-sitter-language
 # 0.1.9) declare `rust-version = "1.90"`, above SLT's MSRV of 1.88, and would
 # break every `syntax-*` feature on 1.88. Revisit when the MSRV reaches 1.90
@@ -124,6 +125,9 @@ ratatui-core = { version = "0.1.2", optional = true, default-features = false, f
 # SIGCONT, preserving `#![forbid(unsafe_code)]` (issue #263). Target-gated so
 # non-unix builds (Windows/WASM) never pull it.
 [target.'cfg(unix)'.dependencies]
+# Held at 0.3 on purpose: crossterm 0.29 (and its signal-hook-mio) depend on
+# signal-hook 0.3, so moving this to 0.4 would compile two copies. Bump
+# together with the crossterm release that moves to 0.4.
 signal-hook = { version = "0.3", optional = true }
 rustix = { version = "1.1.6", features = ["fs", "stdio", "termios"], optional = true }
 mio = { version = "1", features = ["os-poll", "os-ext"], optional = true }

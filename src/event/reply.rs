@@ -101,6 +101,18 @@ fn numeric_fields(body: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Device-Attributes parameter list: digits and `;`, with at least one digit.
+///
+/// Unlike [`numeric_fields`], empty fields are allowed: kitty answers DA1 with
+/// `CSI ? 62 ; c`. Rejecting that left the reply in the input stream, where it
+/// was delivered to the app as ten key presses starting with Esc.
+fn device_attribute_fields(body: &str) -> bool {
+    body.bytes().any(|byte| byte.is_ascii_digit())
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b';')
+}
+
 fn reply_prefix(bytes: &[u8]) -> bool {
     [
         b"\x1b[6;".as_slice(),
@@ -127,7 +139,7 @@ fn is_reply(bytes: &[u8]) -> bool {
             .strip_suffix('c')
             .and_then(|body| body.strip_prefix(['?', '>']))
         {
-            return numeric_fields(fields);
+            return device_attribute_fields(fields);
         }
         if let Some(fields) = body
             .strip_prefix("6;")
@@ -216,6 +228,14 @@ pub(crate) fn cursor_position() -> io::Result<(u16, u16)> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !replay.bytes.is_empty() {
+        // A key pressed while the startup probes ran can leave a partial
+        // sequence behind, most often a lone ESC. Settle it the way `poll`
+        // does; failing here made `run_inline` return an error because the
+        // user pressed Esc a moment too early. The decoded key stays queued
+        // for the first poll.
+        replay.settle(Duration::from_millis(25));
+    }
+    if !replay.bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "unfinished input before native cursor query",
@@ -241,6 +261,32 @@ pub(crate) fn prepare_input() -> io::Result<()> {
 }
 
 impl Replay {
+    /// Give pending bytes up to `timeout` (at most 25 ms) to complete, then
+    /// decode what can be decoded. With a non-zero timeout a sequence that
+    /// is still incomplete afterwards is settled: a lone ESC is an Esc key.
+    /// An unfinished paste or probe reply stays pending.
+    fn settle(&mut self, timeout: Duration) {
+        #[cfg(unix)]
+        {
+            let prefix = self.bytes.clone();
+            let incoming = crate::terminal::read_pending_input(
+                timeout.min(Duration::from_millis(25)),
+                |bytes| {
+                    let mut probe = Replay {
+                        bytes: prefix.clone(),
+                        events: VecDeque::new(),
+                        native_owned: false,
+                    };
+                    probe.bytes.extend_from_slice(bytes);
+                    probe.decode(false);
+                    !probe.events.is_empty()
+                },
+            );
+            self.bytes.extend_from_slice(&incoming);
+        }
+        self.decode(!timeout.is_zero());
+    }
+
     #[cfg(any(unix, test))]
     fn demultiplex(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.bytes.extend_from_slice(bytes);
@@ -629,25 +675,7 @@ pub(crate) fn poll(timeout: Duration) -> io::Result<bool> {
         return Ok(true);
     }
     if !replay.bytes.is_empty() {
-        #[cfg(unix)]
-        {
-            let prefix = replay.bytes.clone();
-            let incoming = crate::terminal::read_pending_input(
-                timeout.min(Duration::from_millis(25)),
-                |bytes| {
-                    let mut probe = Replay {
-                        bytes: prefix.clone(),
-                        events: VecDeque::new(),
-                        native_owned: false,
-                    };
-                    probe.bytes.extend_from_slice(bytes);
-                    probe.decode(false);
-                    !probe.events.is_empty()
-                },
-            );
-            replay.bytes.extend_from_slice(&incoming);
-        }
-        replay.decode(!timeout.is_zero());
+        replay.settle(timeout);
         if !replay.events.is_empty() {
             return Ok(true);
         }
@@ -746,6 +774,30 @@ mod tests {
             b"\x1b[?62;",
         ] {
             assert_eq!(split(bytes), (Vec::new(), bytes.to_vec()));
+        }
+    }
+
+    /// kitty answers DA1 with an empty trailing field (`CSI ? 62 ; c`, or
+    /// `CSI ? 62 ; 52 ; c` with clipboard support). Those are replies, not
+    /// ten key presses starting with Esc.
+    #[test]
+    fn device_attributes_with_empty_fields_are_replies() {
+        for reply in [
+            b"\x1b[?62;c".as_slice(),
+            b"\x1b[?62;52;c",
+            b"\x1b[?62;;4c",
+            b"\x1b[>1;4000;29c",
+            b"\x1b[>0;;c",
+        ] {
+            let mut bytes = b"a".to_vec();
+            bytes.extend_from_slice(reply);
+            bytes.push(b'b');
+            assert_eq!(split(&bytes), (reply.to_vec(), b"ab".to_vec()), "{reply:?}");
+        }
+
+        // No digit at all is not a Device Attributes reply.
+        for input in [b"\x1b[?c".as_slice(), b"\x1b[?;c", b"\x1b[>;;c"] {
+            assert_eq!(split(input), (Vec::new(), input.to_vec()), "{input:?}");
         }
     }
 

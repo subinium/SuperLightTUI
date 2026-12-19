@@ -34,8 +34,36 @@ pub(super) fn read_osc_response(
 }
 
 /// Query the terminal's background color via OSC 11 and return the detected scheme.
-/// Returns `Unknown` after the native input reader has started; raw queries
-/// cannot safely take over crossterm's private partial-input state.
+///
+/// Call it before `run`: it writes `ESC ] 11 ; ? BEL` to stdout and waits up
+/// to ~100 ms for the reply on stdin. A terminal that is not in raw mode is
+/// switched to raw mode for the duration of the query and switched back
+/// afterwards, so the reply is read instead of being echoed on screen or
+/// delivered to the application as key presses. Keys typed while the query
+/// waits are kept and delivered by the next run loop.
+///
+/// Returns [`ColorScheme::Unknown`] when the terminal does not answer in
+/// time, when queries are unavailable (stdin or stdout is not a terminal,
+/// `TERM=dumb`, tmux / screen, Windows, `SLT_DISABLE_TERMINAL_QUERIES=1`), and
+/// after the native input reader has started: raw queries cannot safely take
+/// over its partial-input state, so the scheme cannot be re-read from inside
+/// or after a run loop. Do not call it concurrently with another reader of
+/// stdin, or with a session starting on another thread.
+///
+/// # Example
+///
+/// ```no_run
+/// use slt::{ColorScheme, RunConfig, Theme};
+///
+/// let theme = match slt::detect_color_scheme() {
+///     ColorScheme::Light => Theme::light(),
+///     _ => Theme::dark(),
+/// };
+/// slt::run_with(RunConfig::default().theme(theme), |ui| {
+///     ui.text("hello");
+/// })?;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[cfg(feature = "crossterm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "crossterm")))]
 pub fn detect_color_scheme() -> ColorScheme {
@@ -235,6 +263,10 @@ fn parse_osc52_response(response: &str) -> Option<String> {
 /// the decoded clipboard text, or `None` if the terminal does not answer, the
 /// reply is empty, or it cannot be decoded. Many terminals disable OSC 52 reads
 /// by default for security, in which case this always returns `None`.
+///
+/// A terminal that is not in raw mode is switched to raw mode for the duration
+/// of the query and switched back afterwards, so the reply is read instead of
+/// being echoed on screen or left behind as input.
 ///
 /// # Note
 ///

@@ -277,7 +277,8 @@ impl ThemeWatcher {
     /// parsed cleanly. Returns `None` when nothing changed, or when the new
     /// contents failed to parse — in which case the previous theme is retained
     /// (accessible via [`ThemeWatcher::current`]) and a message is logged to
-    /// stderr.
+    /// stderr. An empty file is taken for a save in progress and ignored, so
+    /// emptying the file does not reset the theme.
     ///
     /// # Example
     ///
@@ -314,6 +315,13 @@ impl ThemeWatcher {
                 return None;
             }
         };
+        // Most editors and `fs::write` truncate the file and then write it.
+        // Read in between, the file is empty, and an empty file is valid
+        // TOML that parses to the default theme: the app would flash that
+        // theme for one frame. The write that follows raises its own event.
+        if source.trim().is_empty() {
+            return None;
+        }
         if source == self.last_source {
             return None;
         }
@@ -611,12 +619,23 @@ mod watch_tests {
         assert_eq!(reloaded.theme.primary, Color::Rgb(255, 0, 0));
         assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
 
+        // A file caught between truncation and the write that follows is
+        // empty. It must not be reported as a reload to the default theme.
+        std::fs::write(&path, "").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(watcher.poll().is_none());
+        assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
+        std::fs::write(&path, "[theme]\nprimary = \"#00ff00\"\n").unwrap();
+        let reloaded = poll_until_change(&mut watcher, Duration::from_secs(5))
+            .expect("watcher should observe the write after the truncation");
+        assert_eq!(reloaded.theme.primary, Color::Rgb(0, 255, 0));
+
         // Write invalid TOML: poll() must not surface it and must keep last good.
         std::fs::write(&path, "this = is [ not valid").unwrap();
         // Give notify a moment, then drain — should never return Some.
         std::thread::sleep(Duration::from_millis(200));
         assert!(watcher.poll().is_none());
-        assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
+        assert_eq!(watcher.current().theme.primary, Color::Rgb(0, 255, 0));
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

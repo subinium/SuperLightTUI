@@ -197,6 +197,19 @@ fn split_drag_ends_on_focus_lost() {
     assert!(!split.dragging);
 }
 
+/// `min_ratio` is a public field; `f64::clamp` panics on inverted or NaN
+/// bounds, so the render path must sanitise it.
+#[test]
+fn split_pane_renders_with_out_of_range_public_min_ratio() {
+    for min_ratio in [0.6, f64::NAN, -1.0, f64::INFINITY] {
+        let mut tb = TestBackend::new(40, 4);
+        let mut split = SplitPaneState::new(0.5);
+        split.min_ratio = min_ratio;
+        tb.render(|ui| split_view(ui, &mut split));
+        tb.assert_contains("│");
+    }
+}
+
 fn scroll_view(ui: &mut Context, scroll: &mut ScrollState) {
     let _ = ui.row(|ui| {
         let _ = ui.scrollable(scroll).grow(1).col(|ui| {
@@ -426,4 +439,36 @@ fn keyed_focusable_keeps_capture_when_a_container_appears_before_it() {
 #[test]
 fn group_container_keeps_capture_when_a_container_appears_before_it() {
     conditional_container_keeps_capture(true);
+}
+
+/// The tab hit-test used a hard-coded gap of 1 while rendering used
+/// `theme.spacing.xs()`, so under a wider density preset a click on the first
+/// cell of a tab selected the tab to its left.
+#[test]
+fn tab_clicks_land_on_the_clicked_tab_under_every_density_preset() {
+    use slt::widgets::TabsState;
+
+    for theme in [
+        slt::Theme::compact(),
+        slt::Theme::comfortable(),
+        slt::Theme::spacious(),
+    ] {
+        let labels = ["One", "Two", "Three", "Four", "Five", "Six"];
+        let mut tabs = TabsState::new(labels.to_vec());
+        let mut tb = TestBackend::new(80, 3);
+        tb.render(|ui| {
+            ui.set_theme(theme);
+            let _ = ui.tabs(&mut tabs);
+        });
+        for (index, label) in labels.iter().enumerate() {
+            // First cell of the tab (its `[`): the cell most likely to be
+            // attributed to the previous tab when the gap is underestimated.
+            let (x, y) = tb.find_text(&format!("[ {label} ]")).expect("tab rendered");
+            tb.run_with_events(EventBuilder::new().click(x, y).build(), |ui| {
+                ui.set_theme(theme);
+                let _ = ui.tabs(&mut tabs);
+            });
+            assert_eq!(tabs.selected, index, "clicked {label}");
+        }
+    }
 }

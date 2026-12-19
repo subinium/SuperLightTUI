@@ -601,12 +601,20 @@ impl Context {
     /// frame's collect pass. Register a name with
     /// [`Context::group`](crate::Context::group):
     ///
-    /// ```ignore
-    /// ui.group("sidebar").border(slt::Border::Rounded).col(|ui| { /* … */ });
-    /// // …next frame:
+    /// ```
+    /// # let mut backend = slt::TestBackend::new(40, 6);
+    /// # for _ in 0..2 {
+    /// # backend.render(|ui| {
+    /// let _ = ui.group("sidebar").border(slt::Border::Rounded).col(|ui| {
+    ///     ui.text("files");
+    /// });
+    /// // From the next frame on, the group's rectangle is known:
     /// if let Some(r) = ui.measured_rect("sidebar") {
     ///     ui.text(format!("sidebar is {}x{}", r.width, r.height));
     /// }
+    /// # });
+    /// # }
+    /// # backend.assert_contains("sidebar is");
     /// ```
     ///
     /// Returns `None` on the first frame (nothing measured yet) and for any
@@ -838,14 +846,23 @@ pub(crate) fn open_url(url: &str) -> Result<(), OpenUrlError> {
     let Some((program, args)) = opener_command(url) else {
         return Ok(());
     };
-    std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(drop)
-        .map_err(OpenUrlError::Spawn)
+        .map_err(OpenUrlError::Spawn)?;
+    // Reap the opener off the UI thread. Dropping a `Child` does not wait
+    // for it, so every opened link used to leave a zombie process behind
+    // until the app exited. If the reaper thread cannot start, the child is
+    // left to the OS exactly as before.
+    let _ = std::thread::Builder::new()
+        .name("slt-open-url".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 #[cfg(test)]

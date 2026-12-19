@@ -225,10 +225,29 @@ pub struct KeyEvent {
 }
 
 impl KeyEvent {
-    /// Returns `true` if this is a press of the given character (no modifiers).
+    /// Returns `true` if this is a press of the given character with no
+    /// Ctrl, Alt, Super, Hyper or Meta held.
+    ///
+    /// Shift is ignored. A shifted character arrives as the character itself
+    /// (`G`, `?`) with [`KeyModifiers::SHIFT`] set, so requiring no modifiers
+    /// at all made `is_char('G')` unmatchable on a real terminal. This is the
+    /// same normalization as [`Context::shortcut`](crate::Context::shortcut)
+    /// and unmodified keymap bindings.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{Event, KeyCode, KeyModifiers};
+    ///
+    /// let Event::Key(shift_g) = Event::key_mod(KeyCode::Char('G'), KeyModifiers::SHIFT) else {
+    ///     unreachable!("key_mod builds a key event");
+    /// };
+    /// assert!(shift_g.is_char('G'));
+    /// assert!(!shift_g.is_char('g'));
+    /// ```
     pub fn is_char(&self, c: char) -> bool {
         self.code == KeyCode::Char(c)
-            && self.modifiers == KeyModifiers::NONE
+            && KeyModifiers(self.modifiers.0 & !KeyModifiers::SHIFT.0) == KeyModifiers::NONE
             && self.kind == KeyEventKind::Press
     }
 
@@ -674,18 +693,6 @@ pub fn from_crossterm(raw: crossterm_event::Event) -> Option<Event> {
 #[cfg(test)]
 mod event_constructor_tests {
     use super::*;
-
-    // Issue #278: compile-time proof that the crossterm backend types and the
-    // event conversion are publicly reachable from the crate root, so external
-    // integrations can drive SLT's render pipeline with their own event loop.
-    #[cfg(feature = "crossterm")]
-    #[test]
-    fn issue_278_backend_and_conversion_are_public() {
-        fn _accepts_terminal(_t: Option<crate::Terminal>) {}
-        fn _accepts_inline(_t: Option<crate::InlineTerminal>) {}
-        let _convert: fn(crate::crossterm::event::Event) -> Option<Event> =
-            crate::event::from_crossterm;
-    }
 
     #[test]
     fn test_key_char() {

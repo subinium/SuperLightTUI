@@ -656,6 +656,7 @@ pub enum FilePickerScanOperation {
 
 /// A structured failure captured while scanning a file-picker directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilePickerScanError {
     /// Operation that failed.
     pub operation: FilePickerScanOperation,
@@ -688,6 +689,7 @@ impl std::error::Error for FilePickerScanError {}
 
 /// Current freshness of a file-picker directory listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilePickerScanStatus {
     /// The directory has not been scanned yet.
     Pending,
@@ -1044,6 +1046,7 @@ impl Default for FilePickerState {
 /// # Ok::<_, std::io::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TableColumn {
     /// Size the column to its content (header + widest cell). Default.
     Auto,
@@ -1089,9 +1092,15 @@ pub struct TableState {
     pub selected: usize,
     /// Multi-row selection as view indices. Empty means no multi-selection.
     ///
+    /// The set follows its rows: when the view is re-sorted or re-filtered,
+    /// or rows are inserted or removed, every index moves to the new view
+    /// position of the row it selected. A row that a filter hides leaves the
+    /// set, and stays unselected when it becomes visible again.
+    ///
     /// Available since v0.21.0.
     pub multi_selected: HashSet<usize>,
-    /// Range-selection anchor (view index) for Shift extension.
+    /// Range-selection anchor (view index) for Shift extension. Follows its
+    /// row like [`multi_selected`](TableState::multi_selected).
     pub(crate) selection_anchor: Option<usize>,
     /// Per-column width policy. Empty means every column is [`TableColumn::Auto`].
     column_specs: Vec<TableColumn>,
@@ -1099,6 +1108,10 @@ pub struct TableState {
     /// Content-derived widths before per-column specs are resolved.
     content_widths: Vec<u32>,
     widths_dirty: bool,
+    /// Sort column the cached widths were measured with: the sorted header
+    /// is two cells wider for its arrow. Compared against the public
+    /// `sort_column` field so a change is noticed however it was made.
+    widths_sort_column: Option<usize>,
     /// Available content width used to resolve [`TableColumn::Percent`].
     resolved_width: u32,
     /// Sorted column index (`None` means no sorting).
@@ -1117,6 +1130,10 @@ pub struct TableState {
     /// the focused row stays inside the body viewport; ignored when paged.
     pub(crate) viewport_offset: usize,
     view_indices: Vec<usize>,
+    /// Sort (`column`, `ascending`) that `view_indices` was ordered with.
+    /// `sort_column` and `sort_ascending` are public fields, so row edits
+    /// patch the view in place only while it still matches them.
+    view_sort: Option<(usize, bool)>,
     pub(super) row_search_cache: Vec<String>,
     pub(super) filter_tokens: Vec<String>,
 }
@@ -1138,6 +1155,7 @@ impl Default for TableState {
             column_widths: Vec::new(),
             content_widths: Vec::new(),
             widths_dirty: true,
+            widths_sort_column: None,
             resolved_width: 0,
             sort_column: None,
             sort_ascending: true,
@@ -1147,8 +1165,44 @@ impl Default for TableState {
             zebra: false,
             viewport_offset: 0,
             view_indices: Vec::new(),
+            view_sort: None,
             row_search_cache: Vec::new(),
             filter_tokens: Vec::new(),
+        }
+    }
+}
+
+/// Sort key for one table cell.
+///
+/// The order is total, which `slice::sort_by` requires (it may panic
+/// otherwise): every finite number sorts before every text cell, numbers
+/// compare numerically and text compares case-insensitively. Comparing "both
+/// parse as numbers, else as text" pair by pair is not transitive
+/// (`9 < 10`, `"10" < "1a"`, `"1a" < "9"`), and `"NaN"` / `"inf"` parse as
+/// floats, so those stay text.
+enum SortKey<'a> {
+    Number(f64),
+    Text(&'a str),
+}
+
+impl<'a> SortKey<'a> {
+    fn of(cell: &'a str) -> Self {
+        match cell.parse::<f64>() {
+            Ok(number) if number.is_finite() => Self::Number(number),
+            _ => Self::Text(cell),
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Number(left), Self::Number(right)) => left.total_cmp(right),
+            (Self::Number(_), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Number(_)) => Ordering::Greater,
+            (Self::Text(left), Self::Text(right)) => left
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(right.chars().flat_map(char::to_lowercase)),
         }
     }
 }
@@ -1234,12 +1288,7 @@ impl TableState {
             .iter()
             .all(|token| cached.contains(token));
         let index = self.rows.len();
-        if !self.widths_dirty {
-            for (width, cell) in self.content_widths.iter_mut().zip(&row) {
-                *width = (*width).max(crate::width::str_width(cell.as_str()) as u32);
-            }
-            self.column_widths.clone_from(&self.content_widths);
-        }
+        self.widen_widths_for(&row);
         self.rows.push(row);
         self.row_search_cache.push(cached);
         if self.sort_column.is_some() {
@@ -1248,43 +1297,102 @@ impl TableState {
             if visible {
                 self.view_indices.push(index);
             }
-            self.page = if self.page_size > 0 {
-                self.page.min(self.total_pages().saturating_sub(1))
-            } else {
-                0
-            };
-            *self.view_cursor_mut() = self
-                .view_cursor()
-                .min(self.view_indices.len().saturating_sub(1));
-            self.prune_selection();
+            self.clamp_view_state();
         }
     }
 
     /// Insert a row at a data index. Returns `false` when out of bounds.
+    ///
+    /// Only the new row is indexed for search and measured. An unsorted view
+    /// is patched in place; a sorted view is re-sorted.
     pub fn insert_row(&mut self, index: usize, row: Vec<impl Into<String>>) -> bool {
         if index > self.rows.len() {
             return false;
         }
-        self.rows
-            .insert(index, row.into_iter().map(Into::into).collect());
-        self.rebuild_row_state();
+        let row: Vec<String> = row.into_iter().map(Into::into).collect();
+        let cached = Self::searchable_row(&row);
+        let visible = self
+            .filter_tokens
+            .iter()
+            .all(|token| cached.contains(token.as_str()));
+        self.widen_widths_for(&row);
+        self.rows.insert(index, row);
+        self.row_search_cache.insert(index, cached);
+
+        if self.view_sort.is_some() || self.sort_spec().is_some() {
+            // The row's place in a sorted view depends on its sort key.
+            self.rebuild_view_remapped(|data| Some(if data >= index { data + 1 } else { data }));
+            return true;
+        }
+        // An unsorted view lists data indices in ascending order.
+        let view = self.view_indices.partition_point(|&data| data < index);
+        for data in &mut self.view_indices[view..] {
+            *data += 1;
+        }
+        if visible {
+            self.view_indices.insert(view, index);
+            self.shift_selection(|idx| Some(if idx >= view { idx + 1 } else { idx }));
+        }
+        self.clamp_view_state();
         true
     }
 
     /// Remove and return a row by underlying data index.
+    ///
+    /// The other rows keep their search entries, their filter result and
+    /// their relative order, so the view is patched in place; column widths
+    /// are re-measured only when the removed row was as wide as a column.
     pub fn remove_row(&mut self, index: usize) -> Option<Vec<String>> {
         if index >= self.rows.len() {
             return None;
         }
         let row = self.rows.remove(index);
-        self.rebuild_row_state();
+        self.row_search_cache.remove(index);
+        if !self.is_dirty() {
+            // A narrower cell cannot have been the one that set its column's
+            // width, so removing it leaves every width as it is.
+            self.widths_dirty = self
+                .content_widths
+                .iter()
+                .zip(&row)
+                .any(|(width, cell)| crate::width::str_width(cell.as_str()) as u32 >= *width);
+        }
+
+        if self.view_sort != self.sort_spec() {
+            // The public sort fields changed without a rebuild: start over.
+            self.rebuild_view_remapped(|data| match data.cmp(&index) {
+                std::cmp::Ordering::Less => Some(data),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(data - 1),
+            });
+            return Some(row);
+        }
+        // The sort is stable and breaks ties by data index, and closing the
+        // gap keeps the remaining indices in the same relative order, so the
+        // view without the removed row is exactly what a rebuild would give.
+        let removed = self.view_indices.iter().position(|&data| data == index);
+        if let Some(view) = removed {
+            self.view_indices.remove(view);
+            self.shift_selection(|idx| match idx.cmp(&view) {
+                std::cmp::Ordering::Less => Some(idx),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(idx - 1),
+            });
+        }
+        for data in &mut self.view_indices {
+            if *data > index {
+                *data -= 1;
+            }
+        }
+        self.clamp_view_state();
         Some(row)
     }
 
     /// Remove all rows and reset cache-coupled selection and pagination state.
     pub fn clear_rows(&mut self) {
         self.rows.clear();
-        self.rebuild_row_state();
+        self.rebuild_row_search_cache();
+        self.rebuild_view();
     }
 
     /// Return the active filter text.
@@ -1647,6 +1755,35 @@ impl TableState {
         self.selection_anchor = Some(from);
     }
 
+    /// Clamp `page` to the last page of the current view.
+    pub(crate) fn clamp_page(&mut self) {
+        if self.page_size > 0 {
+            self.page = self.page.min(self.total_pages().saturating_sub(1));
+        } else {
+            self.page = 0;
+        }
+    }
+
+    /// Order-independent summary of the multi-selection, for detecting a
+    /// change across one widget call without cloning the set: the element
+    /// count plus a wrapping sum and an xor of each index run through a
+    /// 64-bit mixer. Allocation-free; an empty selection costs nothing.
+    pub(crate) fn selection_fingerprint(&self) -> (usize, u64, u64) {
+        let mut sum = 0u64;
+        let mut xor = 0u64;
+        for &index in &self.multi_selected {
+            // splitmix64 finalizer: spreads neighbouring indices apart so
+            // that distinct sets do not cancel in the sum or the xor.
+            let mut mixed = (index as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^= mixed >> 31;
+            sum = sum.wrapping_add(mixed);
+            xor ^= mixed;
+        }
+        (self.multi_selected.len(), sum, xor)
+    }
+
     /// Remove any multi-selection indices that are no longer valid view
     /// indices, and clamp the anchor. Called after the view is rebuilt.
     fn prune_selection(&mut self) {
@@ -1659,8 +1796,96 @@ impl TableState {
         }
     }
 
-    /// Recompute view_indices based on current sort + filter settings.
+    /// Current sort as (`column`, `ascending`), `None` when unsorted.
+    fn sort_spec(&self) -> Option<(usize, bool)> {
+        self.sort_column.map(|column| (column, self.sort_ascending))
+    }
+
+    /// Grow the cached content widths to fit one more row. Skipped while a
+    /// full measurement is pending anyway.
+    fn widen_widths_for(&mut self, row: &[String]) {
+        if self.is_dirty() {
+            return;
+        }
+        for (width, cell) in self.content_widths.iter_mut().zip(row) {
+            *width = (*width).max(crate::width::str_width(cell.as_str()) as u32);
+        }
+        self.column_widths.clone_from(&self.content_widths);
+    }
+
+    /// Move every multi-selection index and the range anchor through `shift`
+    /// after one view row was inserted or removed; `None` drops the index.
+    fn shift_selection(&mut self, shift: impl Fn(usize) -> Option<usize>) {
+        if !self.multi_selected.is_empty() {
+            self.multi_selected = self
+                .multi_selected
+                .iter()
+                .filter_map(|&idx| shift(idx))
+                .collect();
+        }
+        self.selection_anchor = self.selection_anchor.and_then(shift);
+    }
+
+    /// Clamp the page and the cursor to the view and drop selection indices
+    /// past its end.
+    fn clamp_view_state(&mut self) {
+        self.clamp_page();
+        *self.view_cursor_mut() = self
+            .view_cursor()
+            .min(self.view_indices.len().saturating_sub(1));
+        self.prune_selection();
+    }
+
+    /// Recompute `view_indices` from the current sort and filter settings.
+    /// The multi-selection and the range anchor stay on the rows they were
+    /// on; rows that leave the view leave the selection.
     fn rebuild_view(&mut self) {
+        self.rebuild_view_remapped(Some);
+    }
+
+    /// [`rebuild_view`](Self::rebuild_view) for callers that moved rows
+    /// first: `remap` turns a data index from before the edit into the same
+    /// row's index now, or `None` when the row is gone.
+    fn rebuild_view_remapped(&mut self, remap: impl Fn(usize) -> Option<usize>) {
+        // The selection is stored as view indices, so it is read through the
+        // outgoing view before that is replaced.
+        let selected: Vec<usize> = self
+            .multi_selected
+            .iter()
+            .filter_map(|&view| self.view_indices.get(view).copied())
+            .filter_map(&remap)
+            .collect();
+        let anchor = self
+            .selection_anchor
+            .and_then(|view| self.view_indices.get(view).copied())
+            .and_then(&remap);
+
+        self.rebuild_view_order();
+
+        self.multi_selected.clear();
+        self.selection_anchor = None;
+        if selected.is_empty() && anchor.is_none() {
+            return;
+        }
+        let mut is_selected = vec![false; self.rows.len()];
+        for data in selected {
+            if let Some(slot) = is_selected.get_mut(data) {
+                *slot = true;
+            }
+        }
+        for (view, &data) in self.view_indices.iter().enumerate() {
+            if is_selected.get(data).copied().unwrap_or(false) {
+                self.multi_selected.insert(view);
+            }
+            if anchor == Some(data) {
+                self.selection_anchor = Some(view);
+            }
+        }
+    }
+
+    /// Filter and sort the rows into `view_indices`, then clamp the page and
+    /// the cursor. The selection is the caller's to carry over.
+    fn rebuild_view_order(&mut self) {
         let mut indices: Vec<usize> = (0..self.rows.len()).collect();
 
         if !self.filter_tokens.is_empty() {
@@ -1676,28 +1901,14 @@ impl TableState {
         }
 
         if let Some(column) = self.sort_column {
-            indices.sort_by(|a, b| {
-                let left = self
-                    .rows
-                    .get(*a)
-                    .and_then(|row| row.get(column))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let right = self
-                    .rows
-                    .get(*b)
-                    .and_then(|row| row.get(column))
-                    .map(String::as_str)
-                    .unwrap_or("");
-
-                match (left.parse::<f64>(), right.parse::<f64>()) {
-                    (Ok(l), Ok(r)) => l.partial_cmp(&r).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => left
-                        .chars()
-                        .flat_map(char::to_lowercase)
-                        .cmp(right.chars().flat_map(char::to_lowercase)),
-                }
-            });
+            // Classify every cell once (one float parse per row, not one per
+            // comparison), then sort the view by those keys.
+            let keys: Vec<SortKey<'_>> = self
+                .rows
+                .iter()
+                .map(|row| SortKey::of(row.get(column).map_or("", String::as_str)))
+                .collect();
+            indices.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
 
             if !self.sort_ascending {
                 indices.reverse();
@@ -1705,18 +1916,12 @@ impl TableState {
         }
 
         self.view_indices = indices;
-
-        if self.page_size > 0 {
-            self.page = self.page.min(self.total_pages().saturating_sub(1));
-        } else {
-            self.page = 0;
-        }
+        self.view_sort = self.sort_spec();
+        self.clamp_page();
 
         *self.view_cursor_mut() = self
             .view_cursor()
             .min(self.view_indices.len().saturating_sub(1));
-        self.prune_selection();
-        self.widths_dirty = true;
     }
 
     fn rebuild_row_search_cache(&mut self) {
@@ -1740,11 +1945,6 @@ impl TableState {
         searchable
     }
 
-    fn rebuild_row_state(&mut self) {
-        self.rebuild_row_search_cache();
-        self.rebuild_view();
-    }
-
     fn tokenize_filter(filter: &str) -> Vec<String> {
         filter
             .split_whitespace()
@@ -1753,11 +1953,12 @@ impl TableState {
     }
 
     pub(crate) fn recompute_widths(&mut self) {
-        // Skip when no mutation since the last computation. `widths_dirty` is
-        // set by `rebuild_view` (covers `set_rows`, `set_filter`, sort),
-        // `column_widths_spec`, and at construction. Frames without data
-        // mutation become a no-op.
-        if !self.widths_dirty {
+        // Skip when nothing that feeds the widths changed since the last
+        // measurement: the cells (`set_rows`, `clear_rows`, removing a row
+        // as wide as its column), the headers, the column specs or the
+        // sorted column. Filtering and re-ordering leave widths alone, since
+        // every row is measured whether or not it is in the view.
+        if !self.is_dirty() {
             return;
         }
         let col_count = self.headers.len();
@@ -1782,6 +1983,7 @@ impl TableState {
         // known. With no spec set the columns keep their content widths.
         self.column_widths = self.content_widths.clone();
         self.widths_dirty = false;
+        self.widths_sort_column = self.sort_column;
     }
 
     /// Resolve per-column width specs against the content widths, using
@@ -1824,7 +2026,7 @@ impl TableState {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.widths_dirty
+        self.widths_dirty || self.widths_sort_column != self.sort_column
     }
 }
 
@@ -1834,6 +2036,7 @@ impl TableState {
 /// to `Arabic` automatically once there are more than 12 pages so the indicator
 /// never overflows. `Arabic` renders a compact `{page}/{total}` counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PaginatorStyle {
     /// One `●`/`○` glyph per page. Auto-falls back to [`Self::Arabic`] past 12 pages.
     #[default]
@@ -2061,27 +2264,54 @@ impl TreeNode {
     pub fn is_leaf(&self) -> bool {
         self.children.is_empty()
     }
-
-    fn flatten(&self, depth: usize, out: &mut Vec<FlatTreeEntry>) {
-        out.push(FlatTreeEntry {
-            depth,
-            label: self.label.clone(),
-            is_leaf: self.is_leaf(),
-            expanded: self.expanded,
-        });
-        if self.expanded {
-            for child in &self.children {
-                child.flatten(depth + 1, out);
-            }
-        }
-    }
 }
 
-pub(crate) struct FlatTreeEntry {
-    pub depth: usize,
-    pub label: String,
-    pub is_leaf: bool,
-    pub expanded: bool,
+/// Rows `nodes` take on screen: each node, plus the visible rows of its
+/// children while it is expanded.
+fn visible_row_count(nodes: &[TreeNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            1 + if node.expanded {
+                visible_row_count(&node.children)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+/// The node on visible row `target`, counting rows from `cursor`.
+fn visible_node_in<'a>(
+    nodes: &'a [TreeNode],
+    target: usize,
+    cursor: &mut usize,
+) -> Option<&'a TreeNode> {
+    for node in nodes {
+        if *cursor == target {
+            return Some(node);
+        }
+        *cursor += 1;
+        if node.expanded
+            && let Some(found) = visible_node_in(&node.children, target, cursor)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn visit_visible<'a>(
+    nodes: &'a [TreeNode],
+    depth: usize,
+    visit: &mut impl FnMut(usize, &'a TreeNode),
+) {
+    for node in nodes {
+        visit(depth, node);
+        if node.expanded {
+            visit_visible(&node.children, depth + 1, visit);
+        }
+    }
 }
 
 /// State for a hierarchical tree view widget.
@@ -2099,12 +2329,23 @@ impl TreeState {
         Self { nodes, selected: 0 }
     }
 
-    pub(crate) fn flatten(&self) -> Vec<FlatTreeEntry> {
-        let mut entries = Vec::new();
-        for node in &self.nodes {
-            node.flatten(0, &mut entries);
-        }
-        entries
+    /// Number of visible rows: every node whose ancestors are all expanded.
+    pub(crate) fn visible_len(&self) -> usize {
+        visible_row_count(&self.nodes)
+    }
+
+    /// The node drawn on visible row `flat_index`.
+    pub(crate) fn visible_node(&self, flat_index: usize) -> Option<&TreeNode> {
+        let mut cursor = 0usize;
+        visible_node_in(&self.nodes, flat_index, &mut cursor)
+    }
+
+    /// Visit every visible row from top to bottom as `(depth, node)`.
+    ///
+    /// The widgets walk the tree in place instead of collecting the rows
+    /// first, so a frame copies no label however large the tree is.
+    pub(crate) fn for_each_visible<'a>(&'a self, mut visit: impl FnMut(usize, &'a TreeNode)) {
+        visit_visible(&self.nodes, 0, &mut visit);
     }
 
     pub(crate) fn toggle_at(&mut self, flat_index: usize) {
@@ -2167,8 +2408,9 @@ impl DirectoryTreeState {
 
     /// Return selected node label if a node is selected.
     pub fn selected_label(&self) -> Option<&str> {
-        let mut cursor = 0usize;
-        selected_label_in_nodes(&self.tree.nodes, self.tree.selected, &mut cursor)
+        self.tree
+            .visible_node(self.tree.selected)
+            .map(|node| node.label.as_str())
     }
 }
 
@@ -2204,30 +2446,11 @@ fn insert_path(nodes: &mut Vec<TreeNode>, parts: &[&str], depth: usize) {
     insert_path(&mut nodes[idx].children, parts, depth + 1);
 }
 
-fn selected_label_in_nodes<'a>(
-    nodes: &'a [TreeNode],
-    target: usize,
-    cursor: &mut usize,
-) -> Option<&'a str> {
-    for node in nodes {
-        if *cursor == target {
-            return Some(node.label.as_str());
-        }
-        *cursor += 1;
-        if node.expanded
-            && let Some(found) = selected_label_in_nodes(&node.children, target, cursor)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
 /// An absolute calendar date `(year, month 1–12, day 1–31)`.
 ///
 /// Used by [`CalendarState`] to represent range endpoints that can span
-/// month and year boundaries (a `selected_day` alone is scoped to the
-/// currently displayed month). Available since `0.21.0`.
+/// month and year boundaries (a `selected_day` alone carries no month).
+/// Available since `0.21.0`.
 ///
 /// # Example
 ///
@@ -2237,7 +2460,7 @@ fn selected_label_in_nodes<'a>(
 /// let d = CalDate { year: 2024, month: 12, day: 31 };
 /// assert_eq!((d.year, d.month, d.day), (2024, 12, 31));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CalDate {
     /// Calendar year.
     pub year: i32,
@@ -2288,8 +2511,21 @@ pub struct CalendarState {
     pub year: i32,
     /// Current display month (1–12).
     pub month: u32,
-    /// Currently selected day, if any (single-date mode).
+    /// Day of month of the selected date, if any (single-date mode).
+    ///
+    /// The selection is a date: it stays in the month it was made in while
+    /// the calendar shows other months, and
+    /// [`selected_date`](CalendarState::selected_date) reports that month.
+    /// Assigning a different day here selects it in the month displayed at
+    /// that moment, and assigning `None` clears the selection. Assigning the
+    /// day number the field already holds is not a change, whichever month
+    /// is displayed; [`set_selected_date`](CalendarState::set_selected_date)
+    /// selects a date outright.
     pub selected_day: Option<u32>,
+    /// The date `selected_day` was selected as. `selected_day` is a public
+    /// field without a month, so this supplies the month for as long as both
+    /// name the same day (see `selection`).
+    selected_on: Option<CalDate>,
     pub(crate) cursor_day: u32,
     pub(crate) mode: CalendarSelect,
     pub(crate) anchor: Option<CalDate>,
@@ -2313,6 +2549,7 @@ impl CalendarState {
             year,
             month,
             selected_day: None,
+            selected_on: None,
             cursor_day: 1,
             mode: CalendarSelect::Single,
             anchor: None,
@@ -2376,8 +2613,85 @@ impl CalendarState {
     }
 
     /// Returns the selected date as `(year, month, day)`, if any.
+    ///
+    /// This is the date that was picked, whichever month the calendar is
+    /// showing now.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::CalendarState;
+    ///
+    /// let mut cal = CalendarState::from_ym(2024, 6);
+    /// cal.selected_day = Some(15);
+    /// cal.next_month();
+    /// assert_eq!((cal.year, cal.month), (2024, 7));
+    /// assert_eq!(cal.selected_date(), Some((2024, 6, 15)));
+    /// ```
     pub fn selected_date(&self) -> Option<(i32, u32, u32)> {
-        self.selected_day.map(|day| (self.year, self.month, day))
+        self.selection()
+            .map(|date| (date.year, date.month, date.day))
+    }
+
+    /// Select the date `year`-`month`-`day` (single-date mode), whichever
+    /// month is displayed. The displayed month does not change.
+    ///
+    /// Returns `false`, leaving the selection as it was, when the date does
+    /// not exist (`month` outside `1..=12`, or `day` outside that month).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::CalendarState;
+    ///
+    /// let mut cal = CalendarState::from_ym(2024, 7);
+    /// assert!(cal.set_selected_date(2024, 2, 29));
+    /// assert_eq!(cal.selected_date(), Some((2024, 2, 29)));
+    /// assert_eq!((cal.year, cal.month), (2024, 7));
+    /// assert!(!cal.set_selected_date(2023, 2, 29));
+    /// ```
+    pub fn set_selected_date(&mut self, year: i32, month: u32, day: u32) -> bool {
+        if !(1..=12).contains(&month) || day == 0 || day > Self::days_in_month(year, month) {
+            return false;
+        }
+        self.selected_on = Some(CalDate { year, month, day });
+        self.selected_day = Some(day);
+        true
+    }
+
+    /// The single-date selection as an absolute date.
+    ///
+    /// A `selected_day` equal to the recorded day is that recorded date. Any
+    /// other value was assigned through the public field and is read the way
+    /// the field always was: as a day of the displayed month.
+    pub(crate) fn selection(&self) -> Option<CalDate> {
+        let day = self.selected_day?;
+        Some(match self.selected_on {
+            Some(date) if date.day == day => date,
+            _ => CalDate {
+                year: self.year,
+                month: self.month,
+                day,
+            },
+        })
+    }
+
+    /// Record the month of a directly assigned `selected_day` before the
+    /// displayed month can change under it, and keep the day inside that
+    /// month.
+    pub(crate) fn sync_selection(&mut self) {
+        self.selected_on = self.selection().map(|mut date| {
+            date.day = date.day.min(Self::days_in_month(date.year, date.month));
+            date
+        });
+        self.selected_day = self.selected_on.map(|date| date.day);
+    }
+
+    /// Select the cursor day of the displayed month (single-date mode).
+    pub(crate) fn select_cursor(&mut self) {
+        let date = self.cursor_date();
+        self.selected_on = Some(date);
+        self.selected_day = Some(date.day);
     }
 
     /// The normalized selected range as `(start, end)` with `start <= end`.
@@ -2426,6 +2740,32 @@ impl CalendarState {
         self.time_enabled.then_some((self.hour, self.minute))
     }
 
+    /// Set the time shown in the `HH:MM` row and returned by
+    /// [`selected_time`](CalendarState::selected_time).
+    ///
+    /// The calendar widget binds no keys to the time row, so the application
+    /// drives it (for example from its own shortcuts or number inputs).
+    /// `hour` is capped at 23 and `minute` at 59. The row itself is enabled
+    /// by [`with_time`](CalendarState::with_time). Returns `&mut Self` for
+    /// chaining.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::CalendarState;
+    ///
+    /// let mut cal = CalendarState::from_ym(2024, 3);
+    /// cal.with_time().set_time(9, 30);
+    /// assert_eq!(cal.selected_time(), Some((9, 30)));
+    /// cal.set_time(99, 99);
+    /// assert_eq!(cal.selected_time(), Some((23, 59)));
+    /// ```
+    pub fn set_time(&mut self, hour: u8, minute: u8) -> &mut Self {
+        self.hour = hour.min(23);
+        self.minute = minute.min(59);
+        self
+    }
+
     /// The cursor day as an absolute [`CalDate`] in the displayed month.
     pub(crate) fn cursor_date(&self) -> CalDate {
         CalDate {
@@ -2470,26 +2810,36 @@ impl CalendarState {
         }
     }
 
-    /// Navigate to the previous month.
+    /// Navigate to the previous month. The selected date stays where it is.
+    ///
+    /// `month` is a public field; a value outside `1..=12` is read as the
+    /// nearest valid month instead of underflowing.
     pub fn prev_month(&mut self) {
-        if self.month == 1 {
+        self.sync_selection();
+        let month = self.month.clamp(1, 12);
+        if month == 1 {
             self.month = 12;
-            self.year -= 1;
+            self.year = self.year.saturating_sub(1);
         } else {
-            self.month -= 1;
+            self.month = month - 1;
         }
-        self.clamp_days();
+        self.clamp_cursor_day();
     }
 
-    /// Navigate to the next month.
+    /// Navigate to the next month. The selected date stays where it is.
+    ///
+    /// `month` is a public field; a value outside `1..=12` is read as the
+    /// nearest valid month.
     pub fn next_month(&mut self) {
-        if self.month == 12 {
+        self.sync_selection();
+        let month = self.month.clamp(1, 12);
+        if month == 12 {
             self.month = 1;
-            self.year += 1;
+            self.year = self.year.saturating_add(1);
         } else {
-            self.month += 1;
+            self.month = month + 1;
         }
-        self.clamp_days();
+        self.clamp_cursor_day();
     }
 
     pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {
@@ -2518,12 +2868,11 @@ impl CalendarState {
         ((sunday_based + 6) % 7) as u32
     }
 
-    fn clamp_days(&mut self) {
+    /// Keep the cursor inside the displayed month. The selected date is left
+    /// alone: it belongs to the month it was made in, not the one shown.
+    fn clamp_cursor_day(&mut self) {
         let max_day = Self::days_in_month(self.year, self.month);
         self.cursor_day = self.cursor_day.clamp(1, max_day);
-        if let Some(day) = self.selected_day {
-            self.selected_day = Some(day.min(max_day));
-        }
     }
 
     fn is_leap_year(year: i32) -> bool {
@@ -3110,5 +3459,107 @@ mod selection_index_tests {
             let expected = table.selected_row().map(<[String]>::to_vec);
             proptest::prop_assert_eq!(table.remove_selected(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod table_incremental_edit_tests {
+    //! Row edits and view rebuilds redo only the work the change invalidates.
+    use super::*;
+
+    fn notes() -> TableState {
+        // `TableState::new` measures the widths: Name = 5, Note = 15.
+        TableState::new(
+            vec!["Name", "Note"],
+            vec![
+                vec!["carol", "short"],
+                vec!["alice", "the widest note"],
+                vec!["bob", "mid"],
+                vec!["dave", "x"],
+            ],
+        )
+    }
+
+    #[test]
+    fn filtering_and_reordering_keep_the_measured_widths() {
+        let mut table = notes();
+        assert!(!table.is_dirty());
+        table.set_filter("a");
+        assert!(!table.is_dirty(), "hidden rows are still measured");
+
+        table.sort_by(0);
+        assert!(table.is_dirty(), "the sorted header grows by its arrow");
+        table.recompute_widths();
+        assert_eq!(table.column_widths(), [6, 15]);
+
+        table.toggle_sort(0);
+        assert!(!table.is_dirty(), "both arrows are equally wide");
+        table.push_row(vec!["erin", "n"]);
+        assert!(!table.is_dirty(), "a sorted append widens in place");
+
+        table.clear_sort();
+        assert!(table.is_dirty(), "the arrow is gone");
+        table.recompute_widths();
+        assert_eq!(table.column_widths(), [5, 15]);
+    }
+
+    #[test]
+    fn a_sort_column_set_through_the_public_field_is_measured() {
+        let mut table = notes();
+        table.sort_column = Some(0);
+        assert!(table.is_dirty());
+        table.recompute_widths();
+        assert_eq!(table.column_widths(), [6, 15]);
+        assert!(!table.is_dirty());
+    }
+
+    #[test]
+    fn row_edits_index_and_measure_only_the_edited_row() {
+        let mut table = notes();
+        let bob = table.row_search_cache[2].as_ptr();
+
+        // "dave" / "x" is narrower than both columns.
+        assert!(table.remove_row(3).is_some());
+        assert!(!table.is_dirty());
+        assert_eq!(table.row_search_cache.len(), 3);
+        assert_eq!(table.row_search_cache[2].as_ptr(), bob);
+
+        assert!(table.insert_row(0, vec!["al", "y"]));
+        assert!(!table.is_dirty());
+        assert_eq!(table.row_search_cache[0], "al\ny");
+        assert_eq!(table.row_search_cache[3].as_ptr(), bob);
+        assert_eq!(table.column_widths(), [5, 15]);
+
+        // A wider row widens its column in place.
+        assert!(table.insert_row(1, vec!["bartholomew", "z"]));
+        assert!(!table.is_dirty());
+        assert_eq!(table.column_widths(), [11, 15]);
+
+        // Removing the row that set a width is the one case to re-measure.
+        assert!(table.remove_row(1).is_some());
+        assert!(table.is_dirty());
+        table.recompute_widths();
+        assert_eq!(table.column_widths(), [5, 15]);
+    }
+
+    #[test]
+    fn row_edits_rebuild_a_view_whose_sort_fields_were_written_directly() {
+        let mut table = notes();
+        table.sort_by(0); // alice, bob, carol, dave
+        assert_eq!(table.visible_indices(), [1, 2, 0, 3]);
+        table.sort_column = None;
+        assert!(table.remove_row(3).is_some());
+        assert_eq!(table.visible_indices(), [0, 1, 2]);
+
+        let mut table = notes();
+        table.sort_by(0);
+        table.sort_column = None;
+        assert!(table.insert_row(0, vec!["zed", "n"]));
+        assert_eq!(table.visible_indices(), [0, 1, 2, 3, 4]);
+
+        let mut table = notes();
+        table.sort_column = Some(0);
+        assert!(table.remove_row(3).is_some());
+        assert_eq!(table.visible_indices(), [1, 2, 0]);
     }
 }

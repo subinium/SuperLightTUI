@@ -397,6 +397,7 @@ impl IndentConfig {
             return;
         }
         state.push_history();
+        state.touch_rows(*rows.start()..*rows.end() + 1);
         for row in rows.clone() {
             state.lines[row].insert_str(0, &unit);
         }
@@ -436,6 +437,9 @@ impl IndentConfig {
             return;
         }
         state.push_history();
+        if let (Some(&(first, _)), Some(&(last, _))) = (removals.first(), removals.last()) {
+            state.touch_rows(first..last + 1);
+        }
         for &(row, remove) in &removals {
             state.lines[row].replace_range(..remove, "");
         }

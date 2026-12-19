@@ -61,6 +61,15 @@ fn separate_queries_preserve_partial_paste() {
     review_case("queries");
 }
 
+/// Pressing Esc while the startup probes are waiting left a lone ESC pending,
+/// and the inline cursor query refused to run with "unfinished input", so
+/// `run_inline` returned an error. The ESC is settled as an Esc key instead.
+#[cfg(unix)]
+#[test]
+fn cursor_query_settles_a_lone_escape_left_by_the_probes() {
+    review_case("cursor_esc");
+}
+
 #[cfg(unix)]
 #[test]
 fn review_pty_child() {
@@ -82,6 +91,30 @@ fn review_pty_child() {
             "\x1b[?62;4c"
         );
         assert_eq!(read().unwrap(), Event::Paste("A\x1b[?62;4cB".into()));
+    } else if case == "cursor_esc" {
+        let pending = || {
+            REPLAY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bytes
+                .clone()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pending().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ESC never arrived"
+            );
+            assert!(
+                query("\x1b]777;ESC_QUERY\x07", Duration::from_millis(50), |_| {
+                    false
+                })
+                .is_none()
+            );
+        }
+        assert_eq!(pending(), b"\x1b");
+        assert_eq!(cursor_position().unwrap(), (6, 4));
+        assert_eq!(read().unwrap(), key(KeyCode::Esc, KeyModifiers::NONE));
     } else if case == "functional" {
         let count = (6 + 79) * 3 + 2;
         query(

@@ -33,6 +33,18 @@ pub(crate) use tree::{
     wrap_segments,
 };
 
+/// Apply a `min..=max` size constraint without assuming `min <= max`.
+///
+/// Constraints are assembled from independent builder calls (`.w(10)`,
+/// `.min_w(20)`, `.max_w(ui.width() / 2)`), so the pair can be inverted, and
+/// `u32::clamp` panics on an inverted range. When it is, `max` wins, matching
+/// the intrinsic-size path in `LayoutNode::min_width`.
+#[inline]
+pub(crate) const fn clamp_constrained(value: u32, min: u32, max: u32) -> u32 {
+    let floored = if value < min { min } else { value };
+    if floored > max { max } else { floored }
+}
+
 /// Test-only entry point exposing `wrap_segments` for allocation-budget tests.
 ///
 /// Not part of the stable API. Used by `tests/alloc_budget.rs`.

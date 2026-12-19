@@ -317,32 +317,36 @@ impl Context {
         // the visual feedback for `[Yes]` / `[No]` reflects the click in the
         // same frame the click happened. Predict the row's interaction id
         // (the next slot the row will allocate) and look up the previous
-        // frame's rect from `prev_hit_map`. On the first frame the row has
-        // no entry yet, so we fall back to assuming the row starts at (0,0)
-        // — same behaviour as the prior implementation.
+        // frame's rect from `prev_hit_map`.
+        //
+        // Without that rect there is nothing to hit-test (the previous-frame
+        // rule). The row used to be assumed at x = 0 on *any* line in that
+        // case, so on the frame the dialog first appeared an unrelated click
+        // in the right columns answered it: the click that opened a
+        // "Delete?" confirmation could land on `[Yes]`.
         let q_width = crate::width::unicode_width(question) as u32;
-        if !clicked && let Some((mx, my)) = self.last_left_press_pos() {
-            let next_id = self.rollback.interaction_count;
-            let prev_rect = self.prev_hit_map.get(next_id).copied();
-            let row_x = prev_rect.map(|r| r.x).unwrap_or(0);
-            let in_row_y = match prev_rect {
-                Some(r) if r.height > 0 => my >= r.y && my < r.bottom(),
-                _ => true,
-            };
-            if in_row_y {
-                let yes_start = row_x + q_width + 1;
-                let yes_end = yes_start + 5;
-                let no_start = yes_end + 1;
-                let no_end = no_start + 4; // "[No]" = 4 display columns
-                if mx >= yes_start && mx < yes_end {
-                    is_yes = true;
-                    *result = true;
-                    clicked = true;
-                } else if mx >= no_start && mx < no_end {
-                    is_yes = false;
-                    *result = false;
-                    clicked = true;
-                }
+        if !clicked
+            && let Some((mx, my)) = self.last_left_press_pos()
+            && let Some(row) = self
+                .prev_hit_map
+                .get(self.rollback.interaction_count)
+                .copied()
+                .filter(|row| row.height > 0)
+            && my >= row.y
+            && my < row.bottom()
+        {
+            let yes_start = row.x + q_width + 1;
+            let yes_end = yes_start + 5;
+            let no_start = yes_end + 1;
+            let no_end = no_start + 4; // "[No]" = 4 display columns
+            if mx >= yes_start && mx < yes_end {
+                is_yes = true;
+                *result = true;
+                clicked = true;
+            } else if mx >= no_start && mx < no_end {
+                is_yes = false;
+                *result = false;
+                clicked = true;
             }
         }
 

@@ -210,7 +210,8 @@ impl Rect {
     /// Returns an iterator over all (x, y) positions in this rectangle, row by row.
     ///
     /// Iterates from top-left to bottom-right, filling each row left-to-right before
-    /// moving to the next row. Total count is `width * height`.
+    /// moving to the next row. Total count is `width * height`; an empty rectangle
+    /// yields nothing.
     ///
     /// # Example
     /// ```
@@ -218,13 +219,21 @@ impl Rect {
     /// let r = Rect::new(0, 0, 2, 2);
     /// let positions: Vec<(u32, u32)> = r.positions().collect();
     /// assert_eq!(positions, vec![(0, 0), (1, 0), (0, 1), (1, 1)]);
+    /// assert_eq!(Rect::new(0, 0, 0, 5).positions().next(), None);
     /// ```
     #[inline]
     pub fn positions(&self) -> impl Iterator<Item = (u32, u32)> + use<> {
         let x_start = self.x;
         let x_end = self.right();
         let y_start = self.y;
-        let y_end = self.bottom();
+        // A zero-width rectangle has no positions, but its rows would still
+        // be walked one by one looking for some: with a height near
+        // `u32::MAX` the first `next()` would not return. Give it no rows.
+        let y_end = if x_start < x_end {
+            self.bottom()
+        } else {
+            y_start
+        };
 
         (y_start..y_end).flat_map(move |y| (x_start..x_end).map(move |x| (x, y)))
     }
@@ -485,6 +494,16 @@ mod tests {
         let r = Rect::new(5, 3, 2, 2);
         let positions: Vec<(u32, u32)> = r.positions().collect();
         assert_eq!(positions, vec![(5, 3), (6, 3), (5, 4), (6, 4)]);
+    }
+
+    #[test]
+    fn test_positions_zero_width_walks_no_rows() {
+        for r in [Rect::new(0, 0, 0, u32::MAX), Rect::new(9, 4, 0, 1 << 30)] {
+            // The bound holds before any row is visited.
+            assert_eq!(r.positions().size_hint(), (0, Some(0)));
+            assert_eq!(r.positions().count(), 0);
+        }
+        assert_eq!(Rect::new(0, 0, u32::MAX, 0).positions().count(), 0);
     }
 
     #[test]

@@ -31,10 +31,40 @@ pub const DEFAULT_CHORD_TIMEOUT_TICKS: u64 = 60;
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct ChordState {
-    /// Characters accumulated so far toward some registered chord.
-    pub(crate) pending: String,
-    /// Tick of the most recent accepted key; used for timeout expiry.
+    /// Chords with a partial match in progress, one entry per call-site
+    /// sequence. Only armed chords are stored, so this is empty (and holds no
+    /// allocation worth noting) while nothing is being typed.
+    ///
+    /// Progress is tracked per chord. A single shared buffer let every other
+    /// `key_chord` call in the frame overwrite it with its own view of the
+    /// keys, so two registered chords cancelled each other's prefixes.
+    pub(crate) armed: Vec<ArmedChord>,
+}
+
+/// One chord that has matched some, but not all, of its keys.
+#[derive(Debug, Clone)]
+pub(crate) struct ArmedChord {
+    /// The chord as written at the call site (`"gg"`, `"<space>ff"`).
+    pub(crate) seq: String,
+    /// How many of its keys have matched so far (at least one).
+    pub(crate) matched: usize,
+    /// Tick of the most recent matching key.
     pub(crate) last_tick: u64,
+    /// Ticks after `last_tick` at which the prefix is abandoned.
+    pub(crate) timeout_ticks: u64,
+}
+
+impl ChordState {
+    /// Drop every prefix whose timeout has passed.
+    ///
+    /// Run once per frame, independently of the `key_chord` call sites: a
+    /// prefix whose call site is no longer reached (a modal took over, the
+    /// screen changed) must still expire, or an idle-skipping run loop keeps
+    /// rendering for it forever.
+    pub(crate) fn expire(&mut self, tick: u64) {
+        self.armed
+            .retain(|armed| tick.saturating_sub(armed.last_tick) <= armed.timeout_ticks);
+    }
 }
 
 /// State for a command palette overlay.
@@ -54,9 +84,34 @@ pub struct CommandPaletteState {
     /// Check this after `response.changed` is true.
     pub last_selected: Option<usize>,
     selected: usize,
-    /// Cached filtered indices for the last `input` value. Avoids running
-    /// `fuzzy_score` twice per frame (clamp + render).
-    filter_cache: Option<(String, Vec<usize>)>,
+    /// Matches of the last `input` value that was filtered. Avoids running
+    /// `fuzzy_score` over every command on each use within a frame, and on
+    /// every frame the query stays the same.
+    filter_cache: Option<PaletteFilterCache>,
+}
+
+/// The matches of one palette query; see
+/// [`CommandPaletteState::filtered_view`].
+#[derive(Debug, Clone)]
+struct PaletteFilterCache {
+    /// The query these matches belong to.
+    input: String,
+    /// Matching command indices, best match first.
+    indices: Vec<usize>,
+    /// Position in `indices` of the match whose row is widest.
+    widest: Option<usize>,
+}
+
+/// Borrowed view of the commands matching a [`CommandPaletteState`]'s query.
+pub(crate) struct PaletteFilterView<'a> {
+    /// Every command, indexed by the entries of `indices`.
+    pub(crate) commands: &'a [PaletteCommand],
+    /// Matching command indices, best match first.
+    pub(crate) indices: &'a [usize],
+    /// Position in `indices` of the match whose row is widest. That row
+    /// alone decides how wide the list is, so a renderer that leaves out
+    /// rows it cannot show still has to lay this one out.
+    pub(crate) widest: Option<usize>,
 }
 
 impl CommandPaletteState {
@@ -172,24 +227,47 @@ impl CommandPaletteState {
     /// Cached variant of [`Self::filtered_indices`].
     ///
     /// Reuses the previous result when `self.input` has not changed since the
-    /// last call. `command_palette()` invokes this twice per frame (before key
-    /// handling, to clamp the selection index, and again for render); on idle
-    /// frames the second call is served from cache instead of re-running
-    /// `fuzzy_score` over the full command list.
+    /// last call. `command_palette()` asks for the matches several times per
+    /// frame (to clamp the selection index, for key handling, and again for
+    /// render); every call after the first is served from cache instead of
+    /// re-running `fuzzy_score` over the full command list.
     pub(crate) fn filtered_indices_cached(&mut self) -> &[usize] {
-        let needs_recompute = match &self.filter_cache {
-            Some((cached_input, _)) => *cached_input != self.input,
-            None => true,
-        };
-        if needs_recompute {
-            let indices = self.filtered_indices();
-            self.filter_cache = Some((self.input.clone(), indices));
-        }
-        &self
+        self.filtered_view().indices
+    }
+
+    /// The commands matching the current query, with what a renderer needs
+    /// to lay out only part of the list. Cached like
+    /// [`Self::filtered_indices_cached`].
+    pub(crate) fn filtered_view(&mut self) -> PaletteFilterView<'_> {
+        let needs_recompute = self
             .filter_cache
             .as_ref()
-            .expect("filter_cache populated above")
-            .1
+            .is_none_or(|cache| cache.input != self.input);
+        if needs_recompute {
+            let indices = self.filtered_indices();
+            // The first of several equally wide rows, so the choice is stable.
+            let mut widest: Option<(usize, usize)> = None;
+            for (position, &index) in indices.iter().enumerate() {
+                let width = self.commands[index].row_width();
+                if widest.is_none_or(|(_, best)| width > best) {
+                    widest = Some((position, width));
+                }
+            }
+            self.filter_cache = Some(PaletteFilterCache {
+                input: self.input.clone(),
+                indices,
+                widest: widest.map(|(position, _)| position),
+            });
+        }
+        let cache = self
+            .filter_cache
+            .as_ref()
+            .expect("filter_cache populated above");
+        PaletteFilterView {
+            commands: &self.commands,
+            indices: &cache.indices,
+            widest: cache.widest,
+        }
     }
 
     pub(crate) fn filtered_indices(&self) -> Vec<usize> {
@@ -270,6 +348,17 @@ impl PaletteCommand {
     pub fn shortcut(mut self, s: impl Into<String>) -> Self {
         self.shortcut = Some(s.into());
         self
+    }
+
+    /// Display width of this command's palette row, without the two-cell
+    /// selection prefix every row shares: the label, then the shortcut as
+    /// `  (shortcut)`.
+    pub(crate) fn row_width(&self) -> usize {
+        let shortcut = self
+            .shortcut
+            .as_deref()
+            .map_or(0, |s| crate::width::unicode_width(s) + 4);
+        crate::width::unicode_width(&self.label) + shortcut
     }
 }
 

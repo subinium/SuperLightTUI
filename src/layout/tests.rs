@@ -2966,6 +2966,7 @@ fn issue_488_recycled_tree_lays_out_like_a_fresh_one() {
             url: "https://example.com".into(),
             style: Style::new(),
             wrap: false,
+            truncate: false,
             margin: Margin::default(),
             constraints: Constraints::default(),
         });

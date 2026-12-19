@@ -83,12 +83,83 @@ enum InternalEvent {
     PrimaryDeviceAttributes,
 }
 
+/// Introducers of the string-type probe replies this crate asks for: the
+/// Kitty graphics acknowledgement (APC), XTGETTCAP (DCS), and the OSC 11 /
+/// OSC 52 reports.
+const STRING_REPLY_INTRODUCERS: [&[u8]; 5] = [
+    b"\x1b_Gi=31",
+    b"\x1bP1+r",
+    b"\x1bP0+r",
+    b"\x1b]11;",
+    b"\x1b]52;",
+];
+
+/// How long a partial string reply is withheld from the key decoder. Far
+/// longer than the gap inside one reply, short enough that an Alt chord
+/// followed by matching characters is not held back noticeably.
+const REPLY_HOLD: Duration = Duration::from_millis(100);
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum StringReply {
+    /// Ordinary input.
+    No,
+    /// Matches a reply so far; the next bytes decide.
+    Partial,
+    /// A whole, terminated reply.
+    Complete,
+}
+
+/// Classify one pending sequence against the string-type probe replies.
+///
+/// A reply that arrives after its probe timed out (a slow SSH link) reaches
+/// this reader instead of the probe. Its introducer is also an Alt chord
+/// (`ESC _`, `ESC P`, `ESC ]`), so the key decoder delivered the body as typed
+/// characters. The body of every such reply is printable ASCII, so any other
+/// byte ends the match.
+fn string_reply(bytes: &[u8]) -> StringReply {
+    if bytes.len() < 2 || bytes[0] != 0x1b || !matches!(bytes[1], b'_' | b'P' | b']') {
+        return StringReply::No;
+    }
+    let Some(introducer) = STRING_REPLY_INTRODUCERS
+        .iter()
+        .find(|introducer| bytes.starts_with(introducer) || introducer.starts_with(bytes))
+    else {
+        return StringReply::No;
+    };
+    if bytes.len() <= introducer.len() {
+        return StringReply::Partial;
+    }
+    let printable = |content: &[u8]| content.iter().all(|byte| (0x20..=0x7e).contains(byte));
+    match &bytes[introducer.len()..] {
+        [content @ .., 0x07] | [content @ .., 0x1b, b'\\'] if printable(content) => {
+            StringReply::Complete
+        }
+        [content @ .., 0x1b] if printable(content) => StringReply::Partial,
+        content if printable(content) => StringReply::Partial,
+        _ => StringReply::No,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+enum ReplyState {
+    #[default]
+    None,
+    /// `Parser::bytes` holds a possible string-type probe reply.
+    Candidate,
+    /// The rest of a reply too long to hold is being dropped as it arrives.
+    /// `escape` is set after an ESC that may start the terminator.
+    Overflow { escape: bool },
+}
+
 #[derive(Default)]
 struct Parser {
     bytes: Vec<u8>,
     events: VecDeque<Event>,
     paste_bytes: usize,
     cursor: Option<(u16, u16)>,
+    reply: ReplyState,
+    /// When the current reply candidate started, for [`REPLY_HOLD`].
+    reply_since: Option<Instant>,
 }
 
 impl Parser {
@@ -119,26 +190,130 @@ impl Parser {
 
     fn feed(&mut self, bytes: &[u8], more: bool) -> io::Result<()> {
         for (index, byte) in bytes.iter().enumerate() {
-            let limit = if self.bytes.starts_with(b"\x1b[200~") {
-                MAX_PASTE_BYTES
-            } else {
-                MAX_SEQUENCE_BYTES
-            };
-            if self.bytes.len() >= limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "terminal input sequence limit exceeded",
-                ));
-            }
-            self.bytes.push(*byte);
-            match parse::parse_event(&self.bytes, index + 1 < bytes.len() || more) {
-                Ok(Some(event)) => {
-                    self.accept(event)?;
-                    self.bytes.clear();
+            self.push(*byte, index + 1 < bytes.len() || more)?;
+        }
+        Ok(())
+    }
+
+    /// Advance by one byte, withholding late probe replies from the key
+    /// decoder.
+    fn push(&mut self, byte: u8, more: bool) -> io::Result<()> {
+        if let ReplyState::Overflow { escape } = self.reply {
+            match (escape, byte) {
+                (_, 0x07) | (true, b'\\') => self.reply = ReplyState::None,
+                (false, 0x1b) => self.reply = ReplyState::Overflow { escape: true },
+                (false, 0x20..=0x7e) => {}
+                // Not reply content: the reply was cut short. Decoding
+                // resumes here, with the ESC that was held back if any.
+                (held_escape, _) => {
+                    self.reply = ReplyState::None;
+                    if held_escape {
+                        self.decode(0x1b, true)?;
+                    }
+                    return self.push(byte, more);
                 }
-                Ok(None) => {}
-                Err(_) => self.bytes.clear(),
             }
+            return Ok(());
+        }
+        if self.reply == ReplyState::Candidate && self.bytes.len() >= MAX_SEQUENCE_BYTES {
+            // Too long to hold (a clipboard report). Drop the remainder as it
+            // arrives instead of failing the input stream on the size limit.
+            let escape = self.bytes.last() == Some(&0x1b);
+            self.bytes.clear();
+            self.reply_since = None;
+            self.reply = ReplyState::Overflow { escape };
+            return self.push(byte, more);
+        }
+
+        self.append(byte)?;
+        match string_reply(&self.bytes) {
+            StringReply::Complete => {
+                self.bytes.clear();
+                self.reply = ReplyState::None;
+                self.reply_since = None;
+                return Ok(());
+            }
+            // A bare `ESC _` / `ESC P` / `ESC ]` with nothing behind it is
+            // an Alt chord and goes straight to the decoder.
+            StringReply::Partial if more || self.bytes.len() > 2 => {
+                if self.reply != ReplyState::Candidate {
+                    self.reply = ReplyState::Candidate;
+                    self.reply_since = Some(Instant::now());
+                }
+                return Ok(());
+            }
+            StringReply::Partial => {}
+            StringReply::No if self.reply == ReplyState::Candidate => {
+                return self.replay_candidate(more);
+            }
+            StringReply::No => {}
+        }
+        self.parse_pending(more)
+    }
+
+    /// Feed one byte to the key decoder with no reply matching.
+    fn decode(&mut self, byte: u8, more: bool) -> io::Result<()> {
+        self.append(byte)?;
+        self.parse_pending(more)
+    }
+
+    fn append(&mut self, byte: u8) -> io::Result<()> {
+        let limit = if self.bytes.starts_with(b"\x1b[200~") {
+            MAX_PASTE_BYTES
+        } else {
+            MAX_SEQUENCE_BYTES
+        };
+        if self.bytes.len() >= limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "terminal input sequence limit exceeded",
+            ));
+        }
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    fn parse_pending(&mut self, more: bool) -> io::Result<()> {
+        match parse::parse_event(&self.bytes, more) {
+            Ok(Some(event)) => {
+                self.accept(event)?;
+                self.bytes.clear();
+            }
+            Ok(None) => {}
+            Err(_) => self.bytes.clear(),
+        }
+        Ok(())
+    }
+
+    /// The held candidate turned out to be ordinary input: decode it as such,
+    /// in order.
+    fn replay_candidate(&mut self, more: bool) -> io::Result<()> {
+        self.reply = ReplyState::None;
+        self.reply_since = None;
+        let held = std::mem::take(&mut self.bytes);
+        let last = held.len().saturating_sub(1);
+        for (index, byte) in held.iter().enumerate() {
+            let more = index < last || more;
+            if index < 2 {
+                // The introducer is an Alt chord after all. Decoding it
+                // directly keeps it from being held as a candidate again.
+                self.decode(*byte, more)?;
+            } else {
+                self.push(*byte, more)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Release a reply candidate that has been held for [`REPLY_HOLD`]
+    /// without completing: it was typed, not sent by the terminal.
+    fn expire_reply(&mut self, now: Instant) -> io::Result<()> {
+        if self.reply == ReplyState::Candidate
+            && self
+                .reply_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= REPLY_HOLD)
+        {
+            self.replay_candidate(false)?;
         }
         Ok(())
     }
@@ -321,10 +496,17 @@ impl InputSource {
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(cancelled());
             }
+            if self.parser.reply == ReplyState::Candidate {
+                self.parser.expire_reply(Instant::now())?;
+            }
             let cached = !self.parser.events.is_empty();
             let remaining = timeout.map(|wait| wait.saturating_sub(start.elapsed()));
             let wait = if cached || self.readable || self.resize_readable {
                 Some(Duration::ZERO)
+            } else if self.parser.reply == ReplyState::Candidate {
+                // Wake in time to release a held candidate that never
+                // completes.
+                Some(remaining.map_or(REPLY_HOLD, |wait| wait.min(REPLY_HOLD)))
             } else {
                 remaining
             };
@@ -753,6 +935,217 @@ mod tests {
         assert_eq!(parser.pop(), Some(character('b')));
         assert_eq!(parser.pop(), Some(Event::Resize(99, 30)));
         assert!(parser.pop().is_none());
+    }
+
+    fn drain(parser: &mut Parser) -> Vec<Event> {
+        std::iter::from_fn(|| parser.pop()).collect()
+    }
+
+    fn alt(c: char, extra: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT | extra))
+    }
+
+    /// Every probe reply SLT can receive after its probe timed out.
+    const LATE_REPLIES: [&[u8]; 9] = [
+        b"\x1b_Gi=31;OK\x1b\\",
+        b"\x1bP1+r5463=38\x1b\\",
+        b"\x1bP0+r5463\x1b\\",
+        b"\x1bP0+r\x1b\\",
+        b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07",
+        b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\",
+        b"\x1b[?2026;2$y",
+        b"\x1b[>1;4000;29c",
+        b"\x1b[?62;52;c",
+    ];
+
+    /// A reply that arrives after its probe gave up (a slow SSH link) used to
+    /// reach the key decoder: string replies were delivered as typed
+    /// characters, DA2 as its parameters, and a DECRPM swallowed every key
+    /// until a `u` or `c` was typed.
+    #[test]
+    fn late_probe_replies_are_dropped_not_typed() {
+        for reply in LATE_REPLIES {
+            let mut bytes = b"a".to_vec();
+            bytes.extend_from_slice(reply);
+            bytes.extend_from_slice(b"bc");
+
+            let mut parser = Parser::default();
+            parser.feed(&bytes, false).unwrap();
+            assert_eq!(
+                drain(&mut parser),
+                [character('a'), character('b'), character('c')],
+                "{reply:?}"
+            );
+            assert!(parser.bytes.is_empty(), "{reply:?}");
+            assert_eq!(parser.reply, ReplyState::None, "{reply:?}");
+
+            // The same reply split across two reads at every boundary but
+            // two. An ESC with nothing behind it in a read is an Esc key by
+            // the reader's long-standing rule (cut 2), and a bare string
+            // introducer with nothing behind it is an Alt chord, delivered
+            // at once rather than held back (cut 3).
+            let ambiguous = if reply.starts_with(b"\x1b[") {
+                2..3
+            } else {
+                2..4
+            };
+            for cut in (1..bytes.len()).filter(|cut| !ambiguous.contains(cut)) {
+                let mut parser = Parser::default();
+                parser.feed(&bytes[..cut], false).unwrap();
+                parser.feed(&bytes[cut..], false).unwrap();
+                assert_eq!(
+                    drain(&mut parser),
+                    [character('a'), character('b'), character('c')],
+                    "{reply:?} cut at {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alt_chords_that_share_a_reply_introducer_still_arrive() {
+        for (introducer, key) in [
+            (b'_', alt('_', KeyModifiers::NONE)),
+            (b'P', alt('P', KeyModifiers::SHIFT)),
+            (b']', alt(']', KeyModifiers::NONE)),
+        ] {
+            // Alone in a read: delivered at once, not held.
+            let mut parser = Parser::default();
+            parser.feed(&[0x1b, introducer], false).unwrap();
+            assert_eq!(drain(&mut parser), std::slice::from_ref(&key));
+            assert_eq!(parser.reply, ReplyState::None);
+
+            // Followed by input that is not a reply: order is kept.
+            let mut parser = Parser::default();
+            parser.feed(&[0x1b, introducer, b'x', b'y'], false).unwrap();
+            assert_eq!(
+                drain(&mut parser),
+                [key.clone(), character('x'), character('y')]
+            );
+        }
+
+        // Matches a reply for a few bytes, then stops matching.
+        let mut parser = Parser::default();
+        parser.feed(b"\x1b]12", false).unwrap();
+        assert_eq!(
+            drain(&mut parser),
+            [alt(']', KeyModifiers::NONE), character('1'), character('2')]
+        );
+
+        // A control byte is never reply content.
+        let mut parser = Parser::default();
+        parser.feed(b"\x1bP1+r54\r", false).unwrap();
+        let mut expected = vec![alt('P', KeyModifiers::SHIFT)];
+        expected.extend("1+r54".chars().map(character));
+        expected.push(Event::Key(KeyCode::Enter.into()));
+        assert_eq!(drain(&mut parser), expected);
+    }
+
+    #[test]
+    fn a_held_reply_candidate_is_released_after_the_hold_time() {
+        let mut parser = Parser::default();
+        parser.feed(b"\x1bP1", false).unwrap();
+        assert_eq!(parser.reply, ReplyState::Candidate);
+        assert!(drain(&mut parser).is_empty());
+
+        let started = parser.reply_since.unwrap();
+        parser.expire_reply(started + REPLY_HOLD / 2).unwrap();
+        assert!(drain(&mut parser).is_empty(), "still within the hold time");
+
+        parser.expire_reply(started + REPLY_HOLD).unwrap();
+        assert_eq!(
+            drain(&mut parser),
+            [alt('P', KeyModifiers::SHIFT), character('1')]
+        );
+        assert_eq!(parser.reply, ReplyState::None);
+        assert!(parser.bytes.is_empty());
+    }
+
+    /// A clipboard report can exceed the sequence limit. It is dropped as it
+    /// arrives; it must neither fail the input stream nor be typed.
+    #[test]
+    fn an_overlong_reply_is_dropped_without_failing_the_stream() {
+        for terminator in [b"\x07".as_slice(), b"\x1b\\"] {
+            let mut bytes = b"\x1b]52;c;".to_vec();
+            bytes.resize(3 * MAX_SEQUENCE_BYTES, b'A');
+            bytes.extend_from_slice(terminator);
+            bytes.push(b'z');
+            let mut parser = Parser::default();
+            for chunk in bytes.chunks(READ_BYTES) {
+                parser.feed(chunk, false).unwrap();
+            }
+            assert_eq!(drain(&mut parser), [character('z')]);
+            assert_eq!(parser.reply, ReplyState::None);
+        }
+
+        // Cut short by a key: decoding resumes with that key.
+        let mut bytes = b"\x1b]52;c;".to_vec();
+        bytes.resize(2 * MAX_SEQUENCE_BYTES, b'A');
+        bytes.extend_from_slice(b"\x1b[A\rz");
+        let mut parser = Parser::default();
+        parser.feed(&bytes, false).unwrap();
+        assert_eq!(
+            drain(&mut parser),
+            [
+                Event::Key(KeyCode::Up.into()),
+                Event::Key(KeyCode::Enter.into()),
+                character('z')
+            ]
+        );
+    }
+
+    /// Reply-shaped text inside a bracketed paste is the user's data.
+    #[test]
+    fn reply_shaped_text_inside_a_paste_is_kept() {
+        let mut parser = Parser::default();
+        parser
+            .feed(
+                b"\x1b[200~\x1b]11;rgb:0/0/0\x07\x1b_Gi=31;OK\x1b\\\x1b[201~",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            drain(&mut parser),
+            [Event::Paste(
+                "\x1b]11;rgb:0/0/0\x07\x1b_Gi=31;OK\x1b\\".into()
+            )]
+        );
+    }
+
+    proptest::proptest! {
+        /// Input with no ESC never touches the reply filter: one key per
+        /// ASCII letter, in order.
+        #[test]
+        fn plain_text_is_decoded_one_key_per_byte(text in "[a-z0-9 ]{0,200}", cut in 0usize..200) {
+            let bytes = text.as_bytes();
+            let cut = cut.min(bytes.len());
+            let mut parser = Parser::default();
+            parser.feed(&bytes[..cut], false).unwrap();
+            parser.feed(&bytes[cut..], false).unwrap();
+            let expected: Vec<Event> = text.chars().map(character).collect();
+            proptest::prop_assert_eq!(drain(&mut parser), expected);
+        }
+
+        /// Whatever arrives, a held candidate never outlives the hold time
+        /// and nothing is left pending afterwards except a real partial
+        /// sequence.
+        #[test]
+        fn reply_candidates_always_resolve(bytes in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(0x1bu8),
+                proptest::sample::select(b"_P]G+r0123456789;=\\\x07[?>cy$ab\r".to_vec()),
+            ],
+            0..64,
+        )) {
+            let mut parser = Parser::default();
+            if parser.feed(&bytes, false).is_ok() {
+                if let Some(since) = parser.reply_since {
+                    parser.expire_reply(since + REPLY_HOLD).unwrap();
+                }
+                proptest::prop_assert_ne!(parser.reply, ReplyState::Candidate);
+                proptest::prop_assert!(parser.reply_since.is_none());
+            }
+        }
     }
 
     proptest::proptest! {

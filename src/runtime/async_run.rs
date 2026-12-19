@@ -12,6 +12,7 @@ use crate::{Color, ColorDepth, Context, Event, Terminal};
 #[cfg(all(feature = "crossterm", feature = "async"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "crossterm", feature = "async"))))]
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AsyncRunError {
     /// The render loop returned an I/O error.
     Io(io::Error),
@@ -44,6 +45,23 @@ impl std::error::Error for AsyncRunError {
 pub(super) struct AsyncWake {
     generation: std::sync::atomic::AtomicU64,
     notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// Take the stored wake permit, if there is one, without waiting.
+///
+/// `Notify::notified()` resolves on its first poll when a permit is stored,
+/// so a single poll with a no-op waker is a non-blocking "was I notified?"
+/// check. It needs neither the runtime's time driver nor entering the
+/// runtime: the earlier `block_on(timeout(ZERO, ..))` panicked the render
+/// thread on a runtime built without `enable_time`, panicked once the runtime
+/// began shutting down, and registered a timer every 4 ms while idle.
+#[cfg(all(feature = "crossterm", feature = "async"))]
+pub(super) fn take_wake_permit(notify: &tokio::sync::Notify) -> bool {
+    use std::future::Future as _;
+
+    let notified = std::pin::pin!(notify.notified());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    notified.poll(&mut cx).is_ready()
 }
 
 #[cfg(all(feature = "crossterm", feature = "async"))]
@@ -492,12 +510,7 @@ fn run_async_loop_inner<M: Send + 'static>(
             // Keep polling terminal controls, but do not extend the drain with
             // fresh typing after the sender has disconnected.
             input_disconnected |= rx.is_closed() && rx.is_empty();
-            notified |= wake.generation() != observed_wake
-                || runtime.block_on(async {
-                    tokio::time::timeout(Duration::ZERO, wake.notify.notified())
-                        .await
-                        .is_ok()
-                });
+            notified |= wake.generation() != observed_wake || take_wake_permit(&wake.notify);
             let pending = async_work_pending(
                 term.size(),
                 !events.is_empty()

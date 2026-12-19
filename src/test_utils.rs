@@ -612,13 +612,18 @@ impl TestBackend {
         self.frame_state.async_tasks.set_runtime(handle);
     }
 
-    /// Get the rendered text content of row y (trimmed trailing spaces)
+    /// Get the rendered text content of row `y`, with trailing spaces
+    /// trimmed. A row past the bottom of the buffer reads as empty, matching
+    /// [`FrameRecord::line`].
     pub fn line(&self, y: u32) -> String {
         let mut s = String::new();
         for x in 0..self.width {
-            s.push_str(&self.buffer.get(x, y).symbol);
+            if let Some(cell) = self.buffer.try_get(x, y) {
+                s.push_str(&cell.symbol);
+            }
         }
-        s.trim_end().to_string()
+        s.truncate(s.trim_end().len());
+        s
     }
 
     /// Assert that row y equals `expected` (trailing spaces trimmed).

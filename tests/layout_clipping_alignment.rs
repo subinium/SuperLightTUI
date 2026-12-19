@@ -625,3 +625,61 @@ mod measurements {
         }
     }
 }
+
+/// A wrapped text node is laid out at its line count clamped to its min/max
+/// height, but the renderer drew every wrapped line, painting over whatever
+/// was laid out directly below.
+#[test]
+fn wrapped_text_does_not_draw_past_its_own_height() {
+    let text = "aaaa bbbb cccc dddd eeee ffff";
+
+    let mut tb = TestBackend::new(10, 4);
+    tb.render(|ui| {
+        ui.text(text).wrap().max_h(1);
+        ui.text("ZZ");
+    });
+    assert_eq!(tb.line(0).trim_end(), "aaaa bbbb");
+    assert_eq!(tb.line(1).trim_end(), "ZZ");
+    assert_eq!(tb.line(2).trim_end(), "");
+
+    let mut tb = TestBackend::new(10, 4);
+    tb.render(|ui| {
+        ui.text(text).wrap().h(2);
+        ui.text("ZZ");
+    });
+    assert_eq!(tb.line(0).trim_end(), "aaaa bbbb");
+    assert_eq!(tb.line(1).trim_end(), "cccc dddd");
+    assert_eq!(tb.line(2).trim_end(), "ZZ");
+
+    // Styled (segment) text takes the other render branch.
+    let mut tb = TestBackend::new(10, 4);
+    tb.render(|ui| {
+        ui.line_wrap(|ui| {
+            ui.text("aaaa bbbb ").bold();
+            ui.text("cccc dddd eeee ffff");
+        });
+        ui.text("ZZ");
+    });
+    assert_eq!(
+        tb.line(3).trim_end(),
+        "ZZ",
+        "unconstrained wrap keeps all lines"
+    );
+}
+
+/// `.truncate()` is one of the options a link shares with plain text. It was
+/// silently dropped for links, so a long link in a fixed-width column kept
+/// drawing over its neighbour.
+#[test]
+fn truncated_link_stays_inside_its_width() {
+    let mut tb = TestBackend::new(30, 1);
+    tb.render(|ui| {
+        let _ = ui.row(|ui| {
+            ui.link("documentation", "https://example.com/docs")
+                .w(6)
+                .truncate();
+            ui.text("|next");
+        });
+    });
+    assert_eq!(tb.line(0).trim_end(), "docum\u{2026}|next");
+}

@@ -41,6 +41,10 @@ triggers = {
     b"\x1b]777;QUERY2\x07": b"0~A\x1b[?62;4cB\x1b[201",
     b"\x1b]777;QUERY3\x07": b"~\x1b[?62;4c",
     b"\x1b]777;FUNCTIONAL_QUERY\x07": fixture + b"\x1b[?62;4c",
+    # A lone Esc pressed while a startup probe is waiting, then the reply to
+    # the inline cursor-position query that follows.
+    b"\x1b]777;ESC_QUERY\x07": b"\x1b",
+    b"\x1b[6n": b"\x1b[5;7R",
 }
 # Mapping parity is separate from the upstream unsplit-burst liveness defect.
 # No sleeps or extra wake bytes: the child requests each batch after consuming

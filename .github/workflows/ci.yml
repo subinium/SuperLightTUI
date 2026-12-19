@@ -5,6 +5,25 @@ on:
     branches: [main, 'release/**']
   pull_request:
     branches: [main]
+  # Weekly run on main. `stable` moves every six weeks and the advisory
+  # database moves daily, so a new clippy lint or RustSec advisory would
+  # otherwise first show up on the next unrelated pull request.
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+# Least privilege: jobs only read the repository. The Audit job widens this
+# for itself so it can file an issue when an advisory lands on main.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes the run in
+# flight. Runs on main get one group per commit, so they are neither cancelled
+# nor replaced while queued: the pre-tag gate needs a completed result for the
+# exact commit being tagged.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,6 +32,7 @@ jobs:
   check-msrv:
     name: Check (MSRV 1.88)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -30,6 +50,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +62,15 @@ jobs:
       # removed in v0.20.1 (#240) once the global-allocator-counter
       # cross-test contamination was fixed at the source.
       - run: cargo test --all-features
+      # `default-members` limits the command above to superlighttui. The
+      # slt-wasm unit tests are host-independent (CSS, color and wheel
+      # mapping, frame pacing) and run natively without a wasm toolchain.
+      - run: cargo test -p slt-wasm
+      # Standalone crate with its own lockfile, so it is built on its own:
+      # text equivalence with ratatui plus allocation and output-byte
+      # ceilings, with no wall-clock assertions. The target directory sits
+      # under `target/` so rust-cache keeps it.
+      - run: cargo test --manifest-path bench/ratatui-compare/Cargo.toml --target-dir target/ratatui-compare
       - run: cargo build --manifest-path tests/fixtures/runtime_abort/Cargo.toml --target-dir target/runtime-abort
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_boundary
       - run: python3 tests/support/runtime_pty.py target/runtime-abort/debug/slt-runtime-abort abort_background
@@ -48,6 +78,7 @@ jobs:
   api-audit:
     name: API Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -59,7 +90,9 @@ jobs:
       # must be classified; maintained ones compile with #![deny(warnings)].
       - name: Compile every maintained doc snippet (warnings denied)
         run: python3 scripts/check_doc_examples.py --toolchain stable
-      - run: python3 -m unittest discover -s scripts -p smoke_native_release_test.py
+      # Both release smokes: the native one imports `verify_registry` from
+      # `smoke_wasm_release.py`, so its tests gate the native release too.
+      - run: python3 -m unittest discover -s scripts -p 'smoke_*_test.py'
 
   platform-test:
     name: Test (${{ matrix.os }})
@@ -68,6 +101,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -77,6 +111,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -86,9 +121,39 @@ jobs:
       # Type-check the library, tests, examples, and benches in one pass.
       - run: cargo clippy --all-features --all-targets -- -D warnings
 
+  # Clippy does not run rustdoc, so broken intra-doc links and invalid doc
+  # markup only surface here. The stable build is the gate; the nightly build
+  # repeats it with the flags docs.rs uses (`--cfg docsrs` turns on the
+  # unstable `doc_cfg` feature) and is advisory because nightly moves daily.
+  docs:
+    name: Docs (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.toolchain == 'nightly' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stable
+            toolchain: stable
+            rustdocflags: -D warnings
+          - name: docs.rs
+            toolchain: nightly
+            rustdocflags: -D warnings --cfg docsrs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc -p superlighttui --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: ${{ matrix.rustdocflags }}
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -99,6 +164,7 @@ jobs:
   semver:
     name: Semver Check
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
@@ -107,6 +173,12 @@ jobs:
   audit:
     name: Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # `actions-rust-lang/audit` opens or updates an issue per advisory when it
+    # runs on main (push or the weekly schedule); that needs `issues: write`.
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/audit@v1
@@ -114,16 +186,21 @@ jobs:
   typos:
     name: Typos
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: crate-ci/typos@master
+      # Pinned to a release: `@master` picks up every dictionary change the
+      # moment it merges, which turns unrelated pull requests red.
+      - uses: crate-ci/typos@v1.53.0
 
   feature-check:
     name: Feature Combinations
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-hack
       - name: Check the no-default build and each feature independently
         run: cargo hack check -p superlighttui --each-feature --no-dev-deps
@@ -131,6 +208,7 @@ jobs:
   deny:
     name: Deny Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
         checks: [advisories, 'bans licenses sources']
@@ -516,6 +594,7 @@ jobs:
     name: VHS Gallery
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Advisory: VHS rendering needs a virtual TTY + ttyd + ffmpeg and runs the
     # release examples headlessly, which is inherently finicky in CI. The hard
     # gate for README <-> tape parity is the `gallery_manifest` test in the Test
@@ -534,16 +613,26 @@ jobs:
       #     build),
       #   - ttyd from its upstream release binary (not reliably in apt), and
       #   - vhs via `go install` (Go is preinstalled on ubuntu-latest).
+      # Both are pinned to a version; ttyd is also checksum-verified.
       # This drops the flaky action entirely while producing the same toolchain.
       - name: Install VHS toolchain (ffmpeg, ttyd, vhs)
+        env:
+          TTYD_VERSION: "1.7.7"
+          TTYD_SHA256: 8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55
+          VHS_VERSION: v0.12.1
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          sudo curl -fsSL https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 \
-            -o /usr/local/bin/ttyd
-          sudo chmod +x /usr/local/bin/ttyd
-          go install github.com/charmbracelet/vhs@latest
+          # Pinned and checksummed like the multiplexer downloads above; a
+          # `latest` binary would run unverified on every push to main.
+          curl -fsSLO "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.x86_64"
+          echo "${TTYD_SHA256}  ttyd.x86_64" | sha256sum --check
+          sudo install -m 0755 ttyd.x86_64 /usr/local/bin/ttyd
+          # The module path without a `/v2` suffix resolves to the v0 line, so
+          # this pins what `@latest` already installed. Moving to VHS 2.x is a
+          # deliberate change (re-check every tape).
+          go install "github.com/charmbracelet/vhs@${VHS_VERSION}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Verify VHS toolchain
         run: |

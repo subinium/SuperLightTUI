@@ -92,44 +92,29 @@
 #![warn(clippy::missing_panics_doc)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-/// Animation primitives: tween, spring, keyframes, sequence, stagger.
 pub mod anim;
-/// Double-buffered cell grid with clip stack and diff tracking.
 pub mod buffer;
-/// Terminal cell representation.
 pub mod cell;
-/// Chart and data visualization widgets.
 pub mod chart;
-/// UI context, container builder, and widget rendering.
 pub mod context;
-/// Input events (keyboard, mouse, resize, paste).
 pub mod event;
-/// Half-block image rendering.
 pub mod halfblock;
 #[cfg(feature = "crossterm")]
 mod iterm;
-/// Keyboard shortcut mapping.
 pub mod keymap;
-/// Flexbox layout engine and command tree.
 pub mod layout;
-/// Color palettes (Tailwind-style).
 pub mod palette;
 #[cfg(feature = "ratatui")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ratatui")))]
 pub mod ratatui_compat;
-/// Rectangular region type used throughout SLT layout.
 pub mod rect;
 #[cfg(feature = "crossterm")]
 mod sixel;
-/// Styling: colors, borders, padding, margins, themes, constraints.
 pub mod style;
-/// Tree-sitter syntax highlighting integration.
 pub mod syntax;
 #[cfg(feature = "crossterm")]
 mod terminal;
-/// Headless test utilities for unit-testing TUI closures.
 pub mod test_utils;
-/// Widget state types (list, table, input, select, etc.).
 pub mod widgets;
 mod width;
 
@@ -359,8 +344,8 @@ pub mod prelude {
 ///
 /// # Example
 ///
-/// ```ignore
-/// use slt::{Backend, AppState, Buffer, Rect, RunConfig, Context, Event};
+/// ```no_run
+/// use slt::{AppState, Backend, Buffer, Event, Rect, RunConfig};
 ///
 /// struct MyBackend {
 ///     buffer: Buffer,
@@ -432,9 +417,10 @@ pub trait Backend {
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut state = slt::AppState::new();
-/// // state is passed to slt::frame() in your render loop
+/// ```
+/// let state = slt::AppState::new();
+/// // Pass `&mut state` to slt::frame() on every iteration of your loop.
+/// assert_eq!(state.tick(), 0);
 /// ```
 pub struct AppState {
     pub(crate) inner: FrameState,
@@ -485,6 +471,55 @@ impl AppState {
     pub fn set_debug(&mut self, enabled: bool) {
         self.inner.diagnostics.debug_mode = enabled;
     }
+
+    /// Take the lines the UI queued with [`Context::static_log`] since the
+    /// last call.
+    ///
+    /// The built-in run loops print or discard these themselves. A custom
+    /// loop around [`frame()`] calls this after each frame and writes the
+    /// lines wherever its backend keeps scrollback, or drops them. Lines that
+    /// are never taken are kept up to a backlog of 10,000; past that the
+    /// oldest are dropped at the start of the next frame.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{AppState, Backend, Buffer, Rect, RunConfig};
+    ///
+    /// struct Offscreen(Buffer);
+    ///
+    /// impl Backend for Offscreen {
+    ///     fn size(&self) -> (u32, u32) {
+    ///         (self.0.area.width, self.0.area.height)
+    ///     }
+    ///     fn buffer_mut(&mut self) -> &mut Buffer {
+    ///         &mut self.0
+    ///     }
+    ///     fn flush(&mut self) -> std::io::Result<()> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut backend = Offscreen(Buffer::empty(Rect::new(0, 0, 20, 2)));
+    /// let mut state = AppState::new();
+    /// slt::frame(&mut backend, &mut state, &RunConfig::default(), &[], &mut |ui| {
+    ///     ui.static_log("build finished");
+    ///     ui.text("idle");
+    /// })?;
+    /// assert_eq!(state.take_static_log(), ["build finished"]);
+    /// assert!(state.take_static_log().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn take_static_log(&mut self) -> Vec<String> {
+        self.inner
+            .named_states
+            .get_mut(STATIC_LOG_NAMED_STATE_KEY)
+            .and_then(|lines| lines.downcast_mut::<Vec<String>>())
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
 }
 
 impl Default for AppState {
@@ -516,7 +551,19 @@ impl Default for AppState {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// # use slt::{AppState, Backend, Buffer, Rect, RunConfig};
+/// # struct MyBackend(Buffer);
+/// # impl Backend for MyBackend {
+/// #     fn size(&self) -> (u32, u32) { (self.0.area.width, self.0.area.height) }
+/// #     fn buffer_mut(&mut self) -> &mut Buffer { &mut self.0 }
+/// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+/// # }
+/// # fn main() -> std::io::Result<()> {
+/// # let mut my_backend = MyBackend(Buffer::empty(Rect::new(0, 0, 20, 2)));
+/// # let mut state = AppState::new();
+/// # let config = RunConfig::default();
+/// # let events: Vec<slt::Event> = Vec::new();
 /// let keep_going = slt::frame(
 ///     &mut my_backend,
 ///     &mut state,
@@ -524,6 +571,9 @@ impl Default for AppState {
 ///     &events,
 ///     &mut |ui| { ui.text("hello"); },
 /// )?;
+/// assert!(keep_going);
+/// # Ok(())
+/// # }
 /// ```
 pub fn frame(
     backend: &mut impl Backend,
@@ -543,7 +593,19 @@ pub fn frame(
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// # use slt::{AppState, Backend, Buffer, Rect, RunConfig};
+/// # struct MyBackend(Buffer);
+/// # impl Backend for MyBackend {
+/// #     fn size(&self) -> (u32, u32) { (self.0.area.width, self.0.area.height) }
+/// #     fn buffer_mut(&mut self) -> &mut Buffer { &mut self.0 }
+/// #     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+/// # }
+/// # fn main() -> std::io::Result<()> {
+/// # let mut my_backend = MyBackend(Buffer::empty(Rect::new(0, 0, 20, 2)));
+/// # let mut state = AppState::new();
+/// # let config = RunConfig::default();
+/// # fn collect_events() -> Vec<slt::Event> { Vec::new() }
 /// let events: Vec<slt::Event> = collect_events();
 /// let keep_going = slt::frame_owned(
 ///     &mut my_backend,
@@ -552,6 +614,9 @@ pub fn frame(
 ///     events,
 ///     &mut |ui| { ui.text("hello"); },
 /// )?;
+/// assert!(keep_going);
+/// # Ok(())
+/// # }
 /// ```
 pub fn frame_owned(
     backend: &mut impl Backend,

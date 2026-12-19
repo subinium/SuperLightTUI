@@ -275,3 +275,65 @@ fn cached_is_diagnostics_only_and_executes_every_frame() {
     assert_eq!(calls, 4);
     assert_eq!(hits, [0, 1, 0, 1]);
 }
+
+/// Display column of the y-axis divider (`│`, `┤` or `┼`) in one plot row:
+/// the first such glyph between the frame's left and right borders. Rows
+/// without one (frame edges, the x-axis rows) yield `None`.
+fn y_axis_divider_column(line: &str) -> Option<usize> {
+    let inner = line.strip_prefix('│')?.strip_suffix('│')?;
+    let offset = inner.find(['│', '┤', '┼'])?;
+    Some(1 + inner[..offset].width())
+}
+
+fn assert_y_axis_is_straight(rows: &[RenderedLine], width: usize, context: &str) {
+    let mut columns = rows
+        .iter()
+        .inspect(|(line, _)| assert_eq!(line.width(), width, "{context}: {line:?}"))
+        .filter_map(|(line, _)| y_axis_divider_column(line));
+    let first = columns.next().expect("plot rows rendered");
+    for column in columns {
+        assert_eq!(column, first, "{context}: axis divider drifts between rows");
+    }
+}
+
+/// The y-axis title column was a fixed two cells and the title was split by
+/// `char`, so a wide (CJK) title pushed the axis right on its rows.
+#[test]
+fn y_axis_title_with_wide_or_combining_graphemes_keeps_the_axis_straight() {
+    for title in ["Y", "\u{c628}\u{b3c4}", "e\u{301}a", "\u{6e29}\u{5ea6}C"] {
+        let style = Style::new();
+        let mut builder = ChartBuilder::new(40, 12, style, style);
+        builder.frame(true).ylabel(title);
+        builder.line(&[(0.0, 1.0), (1.0, 4.0), (2.0, 2.0)]);
+        let rows = ChartRenderer::new(builder.build()).render();
+        assert_y_axis_is_straight(&rows, 40, title);
+    }
+}
+
+/// The label column was measured from one label set and drawn from another,
+/// so degenerate manual ticks produced rows of different widths.
+#[test]
+fn degenerate_manual_y_ticks_keep_the_axis_straight() {
+    let data = [(0.0, 0.0), (1.0, 1000.0)];
+    let style = Style::new();
+
+    let mut builder = ChartBuilder::new(40, 12, style, style);
+    builder.frame(true).yticks(&[5.0, 5.0, 5.0]);
+    builder.line(&data);
+    let rows = ChartRenderer::new(builder.build()).render();
+    assert_y_axis_is_straight(&rows, 40, "equal manual ticks");
+
+    let mut builder = ChartBuilder::new(40, 12, style, style);
+    builder.frame(true).ytick_labels(&[], &[]);
+    builder.line(&data);
+    let rows = ChartRenderer::new(builder.build()).render();
+    assert_y_axis_is_straight(&rows, 40, "empty manual ticks");
+
+    let mut builder = ChartBuilder::new(40, 12, style, style);
+    builder
+        .frame(true)
+        .ytick_labels(&[0.0, 500.0, 1000.0], &["low"]);
+    builder.line(&data);
+    let rows = ChartRenderer::new(builder.build()).render();
+    assert_y_axis_is_straight(&rows, 40, "fewer labels than ticks");
+}

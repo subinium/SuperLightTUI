@@ -1,5 +1,9 @@
 [graph]
 targets = []
+# Check the optional dependencies too (tokio, notify, image, tree-sitter, …).
+# The CI action already passes `--all-features`; setting it here makes a plain
+# local `cargo deny check` cover the same graph.
+all-features = true
 
 [advisories]
 db-path = "~/.cargo/advisory-db"
@@ -11,8 +15,6 @@ allow = [
     "MIT",
     "Apache-2.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Zlib",
