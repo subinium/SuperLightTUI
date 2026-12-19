@@ -1,14 +1,12 @@
 //! Frame-kernel parity: `frame()` with a custom backend must produce the
 //! same buffers as `TestBackend` for previous-frame hit testing. Parity for
 //! stateful hooks across arbitrary event sequences is covered by
-//! `tests/kernel_proptest.rs`.
-
-mod support;
+//! `kernel_proptest`.
 
 use slt::widgets::TabsState;
 use slt::{AppState, Context, EventBuilder, TestBackend};
 
-use support::{RecordingBackend, render_with_frame_backend};
+use crate::support::{RecordingBackend, render_with_frame_backend};
 
 fn render_tabs(ui: &mut Context, state: &mut TabsState) {
     let _ = ui.tabs(state);

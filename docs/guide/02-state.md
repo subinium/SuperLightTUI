@@ -103,6 +103,96 @@ ui.text(format!("{} matches", filtered.get(ui).len()));
 Use `use_memo` when the computation is deterministic and should only rerun when the dependency tuple changes.
 Like `use_state`, call order must stay stable across frames.
 
+## Keyed state for dynamic lists
+
+`use_state` finds its slot by call order, so it cannot live inside a loop over
+data that changes. `ui.use_state_keyed(key, init)` (and
+`use_state_keyed_default::<T>(key)`) finds its slot by a key instead, usually
+built from the item's id:
+
+<!-- slt-check: {"name": "state_keyed_rows", "features": [], "context": "ui", "setup": "struct Mail { id: u64, subject: String } let inbox = vec![Mail { id: 7, subject: String::from(\"Hello\") }];"} -->
+```rust
+for mail in &inbox {
+    let expanded = ui.use_state_keyed(format!("inbox::row-{}", mail.id), || false);
+    if ui.button(&mail.subject).clicked {
+        let open = expanded.get_mut(ui);
+        *open = !*open;
+    }
+    if *expanded.get(ui) {
+        ui.text("...body...");
+    }
+}
+```
+
+Keys share one namespace per app: prefix them with the component
+(`inbox::`). A keyed slot lives until you release it, so a row that scrolls out
+of view and back keeps its state. That also means one slot per key ever used:
+an app whose keys never repeat (a feed keyed by a growing id, one entry per
+opened record) grows until it releases the keys it is done with.
+
+### Releasing keyed and per-screen state
+
+Release what is no longer shown, at the point the app knows it is gone:
+
+- `ui.remove_state_keyed(key)` drops one slot (an item was deleted).
+- `ui.retain_state_keyed(|key| keep)` keeps only the slots `keep` accepts.
+  Called once per frame after the rows are drawn, it bounds a list with
+  never-repeating keys. `keep` sees every key, so match your own prefix and
+  keep the rest.
+- `ui.keyed_state_count()` reports how many slots are live, to spot growth.
+
+<!-- slt-check: {"name": "state_keyed_release", "features": [], "context": "ui", "setup": "let feed: Vec<u64> = (100..120).collect();"} -->
+```rust
+// `feed` holds the ids still in the feed, oldest first; older ids are gone.
+for id in &feed {
+    let seen = ui.use_state_keyed(format!("feed::row-{id}"), || false);
+    *seen.get_mut(ui) = true;
+}
+let oldest = feed.first().copied().unwrap_or(0);
+ui.retain_state_keyed(|key| {
+    key.strip_prefix("feed::row-")
+        .and_then(|id| id.parse::<u64>().ok())
+        .is_none_or(|id| id >= oldest)
+});
+```
+
+Screens work the same way. `ui.screen(name, &mut screens, ..)` gives each
+screen its own hook slots and remembers its focus, and keeps both after the
+screen is popped so that going back restores it. For screens whose names come
+from data (`"message-42"`), release them once they leave the stack:
+
+- `ui.remove_screen_state(&mut screens, name)` drops one popped screen's hook
+  slots and saved focus.
+- `ui.retain_screen_state(&mut screens, |name| keep)` drops every popped screen
+  that `keep` rejects; screens on the stack always stay. With `|_| false`,
+  once per frame after the screens are declared, a popped screen starts fresh
+  when it is pushed again.
+- `ModeState::retain_modes` does the same for modes.
+
+<!-- slt-check: {"name": "state_screen_release", "features": [], "context": "ui", "setup": "let mut screens = ScreenState::new(\"inbox\");"} -->
+```rust
+let current = screens.current().to_string();
+ui.screen("inbox", &mut screens, |ui| {
+    if ui.button("Open message 42").clicked {
+        ui.push_screen("message-42");
+    }
+});
+if current != "inbox" {
+    ui.screen(&current, &mut screens, |ui| {
+        let draft = ui.use_state(String::new);
+        ui.text(format!("draft: {}", draft.get(ui)));
+        if ui.button("Back").clicked {
+            ui.pop_screen();
+        }
+    });
+}
+// Message screens are not revisited: drop each one once it is popped.
+ui.retain_screen_state(&mut screens, |name| !name.starts_with("message-"));
+```
+
+`tests/steady_state_memory.rs` runs both patterns for thousands of frames with
+keys and screen names that never repeat, and checks that the heap stays flat.
+
 ## The previous-frame rule
 
 This is the canonical explanation; other pages link here.
@@ -261,7 +351,9 @@ last completed frame, so it is 0 on frame 0.
 #### Pitfall 3: animating toward a previous-frame rect
 
 `Tween`, `Spring`, `Keyframes`, `Sequence`, and `Stagger` from
-`src/anim.rs` all take the current tick via `value(ui.tick())`. When the
+`src/anim.rs` take the current tick via `value(ui.tick())`, or the frame
+clock via `value_at(ui.time())` when built with a `Duration`
+([Frames or time](07-animation.md#frames-or-time)). When the
 animation target is another widget's rect, thread the previous-frame rect
 through `use_state` so the animation keeps a stable target across
 re-layouts:

@@ -192,6 +192,31 @@ impl EventBuilder {
         self
     }
 
+    /// Append a key-release event for any key, including non-character keys
+    /// such as Enter or the arrows.
+    ///
+    /// The release counterpart of [`key_code`](EventBuilder::key_code),
+    /// matched by [`Context::key_code_release`](crate::Context::key_code_release).
+    /// Since 0.27.1.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{EventBuilder, KeyCode, TestBackend};
+    ///
+    /// let mut tb = TestBackend::new(20, 1);
+    /// let mut released = false;
+    /// let events = EventBuilder::new().key_code_release(KeyCode::Enter).build();
+    /// tb.run_with_events(events, |ui| {
+    ///     released = ui.key_code_release(KeyCode::Enter);
+    /// });
+    /// assert!(released);
+    /// ```
+    pub fn key_code_release(mut self, code: KeyCode) -> Self {
+        self.events.push(Event::key_code_release(code));
+        self
+    }
+
     /// Append a terminal focus-gained event.
     pub fn focus_gained(mut self) -> Self {
         self.events.push(Event::FocusGained);

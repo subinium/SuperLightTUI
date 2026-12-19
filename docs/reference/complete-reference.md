@@ -118,7 +118,7 @@ Embedding with your own event loop (issue #278): the built-in crossterm backends
 | `RunConfig` | Per-run configuration. |
 | `MouseMode` | `Off` / `Click` / `Drag` / `Hover` mouse reporting level for `RunConfig::mouse_mode`. Default (`None`) resolves to `Drag` locally, `Click` over SSH/mosh; `RunConfig::effective_mouse_mode()` returns the resolved mode. `RunConfig::mouse(true)` = `Hover`, `mouse(false)` = `Off`. |
 | `TestBackend` | Headless backend for tests: `TestBackend::new(w, h).render(|ui| ...)`, then `assert_contains`/`line`/`to_string_trimmed`. |
-| `EventBuilder` | `EventBuilder::new().key('a').key_code(KeyCode::Enter).click(5, 2).mouse_up(x, y).drag(x, y).key_release('c').focus_gained().focus_lost().scroll_up(x, y).paste("txt").resize(w, h).build()`. |
+| `EventBuilder` | `EventBuilder::new().key('a').key_code(KeyCode::Enter).click(5, 2).mouse_up(x, y).drag(x, y).key_release('c').key_code_release(KeyCode::Enter).focus_gained().focus_lost().scroll_up(x, y).paste("txt").resize(w, h).build()`. `TestBackend::advance_time(d)` drives `ui.time()` and the schedulers; `advance_time(Duration::ZERO)` freezes the clock. |
 
 ### Style and layout
 | Type | Notes |
@@ -150,11 +150,12 @@ Embedding with your own event loop (issue #278): the built-in crossterm backends
 | `Spacing` | `{ base: u32 }`. Methods: `none()`, `xs()`, `sm()`, `md()`, `lg()`, `xl()`, `xxl()`. `Spacing::new(2)` doubles everything. `ui.spacing()` returns the current one. |
 | `WidgetColors` | `WidgetColors::new().fg(c).bg(c).border(c).accent(c).theme_fg(t).theme_bg(t).theme_border(t).theme_accent(t)`. Pass to `_colored` variants. |
 | `WidgetTheme` | Default colors for all instances of a widget type. `WidgetTheme::new().button(colors).table(colors).list(...).select(...)` etc. Set via `RunConfig::widget_theme`. |
+| `ThemeFile` / `ThemeWatcher` | TOML theme files. `ThemeFile::load(path)` (`serde`). `ThemeWatcher::new(path) -> Result<_, ThemeLoadError>` (`theme-watch`): call `.poll() -> Option<ThemeFile>` once per frame and `ui.set_theme(file.theme)`; `.current()` is the last good theme; `.last_error() -> Option<&ThemeLoadError>` (0.27.1) says why the file on disk is not applied. `poll` never prints. See [Theme files and hot reload](../guide/06-theming.md#theme-files-and-hot-reload). |
 
 ### Events, input, keymap
 | Type | Notes |
 |---|---|
-| `Event` | `Key(KeyEvent)`, `Mouse(MouseEvent)`, `Resize(w, h)`, `Paste(String)`, `FocusLost`, `FocusGained`. |
+| `Event` | `Key(KeyEvent)`, `Mouse(MouseEvent)`, `Resize(w, h)`, `Paste(String)`, `FocusLost`, `FocusGained`. Constructors for tests and custom backends include `Event::key_release(c)` and `Event::key_code_release(code)` (0.27.1, any `KeyCode`); terminals report releases only with the Kitty keyboard protocol. |
 | `KeyEvent` | `{ code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind }`. |
 | `KeyCode` | `Char(char)`, `Enter`, `Esc`, `Tab`, `BackTab`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right`, `Insert`, `F(u8)`, `Null`, `CapsLock`, `ScrollLock`, `NumLock`, `PrintScreen`, `Pause`, `Menu`, `KeypadBegin`, `Media(m)`, `Modifier(m)`. |
 | `KeyModifiers` | Bitflags: `NONE`, `SHIFT`, `CONTROL`, `ALT`, `SUPER`, `HYPER`, `META`. |
@@ -166,13 +167,16 @@ Embedding with your own event loop (issue #278): the built-in crossterm backends
 | `Binding` | Entry in a `KeyMap` (`{ key, modifiers, display, description, visible }`). |
 
 ### Animation
+
+Every animation struct runs on one of two timelines, chosen at construction: rendered frames (`ui.tick()`, a `u64`; length follows the tick rate) or frame-clock time (`ui.time()`, a `Duration` since the first frame; the same at any tick rate, 0.27.1). Sample a frame-count animation with `reset(tick)` / `value(tick)` and a `Duration` one with `reset_at(time)` / `value_at(time)`; mixing the two panics in debug builds. [Frames or time](../guide/07-animation.md#frames-or-time).
+
 | Type | Notes |
 |---|---|
-| `Tween` | `Tween::new(from, to, duration_ticks).easing(ease_out_quad).on_complete(|| {})`. `.reset(tick)`, `.value(tick) -> f64`, `.is_done() -> bool`. |
-| `Spring` | `Spring::new(initial, stiffness, damping)`. `.set_target(v)`, `.tick()`, `.value() -> f64`. |
-| `Keyframes` | Timeline with stops. `Keyframes::new(duration).stop(0.0, 0.0).stop(0.5, 100.0).stop(1.0, 0.0).loop_mode(LoopMode::Repeat)`. |
-| `Sequence` | Chained tween segments in order. |
-| `Stagger` | `Stagger::new(from, to, duration).delay(ticks).items(count)`. `.value(tick, item_index)`. `.is_done()` reports completion of the last sampled item; `.is_all_done(tick, item_count) -> bool` reports completion of every item in the batch. |
+| `Tween` | `Tween::new(from, to, duration_ticks).easing(ease_out_quad).on_complete(|| {})`. `.reset(tick)`, `.value(tick) -> f64`, `.is_done() -> bool`. Time form: `Tween::over(from, to, Duration)`, `.reset_at(ui.time())`, `.value_at(ui.time())`. |
+| `Spring` | `Spring::new(initial, stiffness, damping)`. `.set_target(v)`, `.tick()` (one step per call), `.value() -> f64`. `.tick_at(ui.time())` instead steps once per 16 ms of frame-clock time. |
+| `Keyframes` | Timeline with stops. `Keyframes::new(duration_ticks).stop(0.0, 0.0).stop(0.5, 100.0).stop(1.0, 0.0).loop_mode(LoopMode::Repeat)`. Time form: `Keyframes::over(Duration)` + `reset_at` / `value_at`. |
+| `Sequence` | Chained tween segments in order: `.then(from, to, ticks, easing)`, or `.then_over(from, to, Duration, easing)` + `reset_at` / `value_at` (one form per sequence). |
+| `Stagger` | `Stagger::new(from, to, duration_ticks).delay(ticks).items(count)`. `.value(tick, item_index)`. `.is_done()` reports completion of the last sampled item; `.is_all_done(tick, item_count) -> bool` reports completion of every item in the batch. Time form: `Stagger::over(from, to, Duration).delay_for(Duration)`, `.value_at(time, i)`, `.is_all_done_at(time, n)`. |
 | `LoopMode` | `Once`, `Repeat`, `PingPong`. |
 | Easings (under `slt::anim::*`) | `ease_linear`, `ease_in_quad`, `ease_out_quad`, `ease_in_out_quad`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_out_elastic`, `ease_out_bounce`. |
 
@@ -196,12 +200,12 @@ Embedding with your own event loop (issue #278): the built-in crossterm backends
 
 | State | Widget it drives |
 |---|---|
-| `TextInputState` | `text_input`, `text_input_colored` |
+| `TextInputState` | `text_input`, `text_input_colored`. `.inline(true)` (0.27.1) draws one borderless row for a `> query` prompt |
 | `TextareaState` | `textarea` |
 | `CodeEditorState` | `code_editor` |
 | `SelectState` | `select`, `select_colored` |
 | `RadioState` | `radio`, `radio_colored` |
-| `MultiSelectState` | `multi_select` |
+| `MultiSelectState` | `multi_select`. `.max_visible(rows)` (0.27.1) windows a long list around the cursor |
 | `TabsState` | `tabs`, `tabs_colored` |
 | `ListState` | `list`, `list_colored`, `virtual_list` |
 | `TableState` | `table`, `table_colored` |
@@ -209,11 +213,11 @@ Embedding with your own event loop (issue #278): the built-in crossterm backends
 | `DirectoryTreeState` | `directory_tree` |
 | `TreeNode` | Item in `TreeState.nodes`. `TreeNode::new(label).expanded().children(vec![...])`. |
 | `CalendarState` | `calendar` |
-| `FilePickerState`, `FileEntry` | `file_picker` |
+| `FilePickerState`, `FileEntry` | `file_picker`. `.background_scan(true)` (0.27.1) reads directories on a worker thread |
 | `CommandPaletteState`, `PaletteCommand` | `command_palette` |
 | `ScrollState` | `scrollable`, `scrollbar`, `scroll_col`, `scroll_row` |
 | `SpinnerState` | `spinner` |
-| `ToastState`, `ToastMessage`, `ToastLevel` | `toast` |
+| `ToastState`, `ToastMessage`, `ToastLevel` | `toast` (durations in ticks); `ui.notify(msg, level)` / `ui.notify_for(msg, level, Duration)` need no state |
 | `AlertLevel` | `alert` severity |
 | `ButtonVariant` | `ui.button(label).variant(v)` (`Default`, `Primary`, `Danger`, `Outline`) |
 | `Trend` | `stat_trend` (`Up`, `Down`) |
@@ -440,7 +444,11 @@ fn main() -> std::io::Result<()> {
     slt::run(move |ui| {
         if ui.button("Save").clicked { toasts.success("Saved!", ui.tick()); }
         // OR, without owning a ToastState:
-        if ui.button("Ping").clicked { ui.notify("ping!", ToastLevel::Info); }
+        if ui.button("Ping").clicked { ui.notify("ping!", ToastLevel::Info); } // 180 frames
+        // Same, for a fixed time at any tick rate:
+        if ui.button("Copy").clicked {
+            ui.notify_for("copied", ToastLevel::Info, std::time::Duration::from_secs(2));
+        }
         ui.toast(&mut toasts);
     })
 }
@@ -465,13 +473,15 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+The list scrolls to keep the selected row visible; the wheel moves the selection and a click runs the command under the pointer. An open `select` dropdown scrolls the same way.
+
 ### 6.11 Real-time updates with tick
 <!-- slt-check: {"name": "tick_updates", "features": ["crossterm"], "context": "module"} -->
 ```rust
 fn main() -> std::io::Result<()> {
-    let start = std::time::Instant::now();
     slt::run(move |ui| {
-        let elapsed = start.elapsed();
+        // Frame-clock time since the first frame, read once per frame
+        let elapsed = ui.time();
         ui.text(format!("uptime: {}s", elapsed.as_secs()));
         // tick counter is monotonic frame index, not wall-clock
         ui.progress((ui.tick() % 60) as f64 / 60.0);
@@ -524,6 +534,8 @@ if ui.file_picker(&mut picker).clicked {
     if let Some(path) = picker.selected_file() { println!("picked: {:?}", path); }
 }
 ```
+
+For a network mount or a directory with tens of thousands of entries, build the state with `.background_scan(true)`: the scan runs on a worker thread and the widget shows `(loading)` until the result lands, instead of stalling the frame.
 
 ### 6.15 Custom Widget
 <!-- slt-check: {"name": "custom_widget", "features": [], "context": "module"} -->
@@ -589,6 +601,32 @@ fn main() -> std::io::Result<()> {
         for (i, item) in items.iter().enumerate() {
             let a = stagger.value(ui.tick(), i);
             ui.text(*item).fg(Color::Rgb(255, 255, (a * 255.0) as u8));
+        }
+    })
+}
+```
+
+The tick counts above (30, 20, 60) are rendered frames, about 0.5 s, 0.3 s and 1 s at the default 16 ms `tick_rate`, but six times longer at 100 ms. Built with a `Duration`, the same animations last the same at any tick rate (0.27.1):
+
+<!-- slt-check: {"name":"animation_duration", "features":["crossterm"], "context":"module"} -->
+```rust
+use std::time::Duration;
+
+use slt::{Spring, Stagger, Tween};
+
+fn main() -> std::io::Result<()> {
+    let mut fade = Tween::over(0.0, 1.0, Duration::from_millis(500));
+    let mut spring = Spring::new(0.0, 0.2, 0.85);
+    let mut rows = Stagger::over(0.0, 4.0, Duration::from_millis(300))
+        .delay_for(Duration::from_millis(50));
+    slt::run(move |ui| {
+        let now = ui.time(); // the same value for every call in this frame
+        let hovered = ui.button("Target").hovered;
+        spring.set_target(if hovered { 1.0 } else { 0.0 });
+        spring.tick_at(now); // one step per 16 ms since the last call
+        ui.text(format!("{:.2} {:.2}", fade.value_at(now), spring.value()));
+        for i in 0..3 {
+            ui.text(format!("row {i}")).ml(rows.value_at(now, i) as u32);
         }
     })
 }
@@ -924,7 +962,7 @@ fn headless_snapshot_and_click() {
 8. **`*State` must outlive the closure.** Create `TextInputState`, `ListState`, etc. **outside** `slt::run(...)` (or use hooks). Creating them fresh inside the closure throws away the state every frame.
 9. **`TextInputState` vs `TextareaState`.** Single-line vs multi-line. They are not interchangeable.
 10. **`consume_key` vs `key`.** `consume_key(c)` marks the event consumed so other widgets ignore it. Use this in custom widgets or global shortcuts that should not bubble.
-11. **Two animation layers.** `ui.animate_bool(id, on)` / `ui.animate_value(id, target, ticks)` are `Context` methods with built-in state (linear, CSS-transition-like). `Tween`, `Spring`, `Keyframes`, `Sequence`, `Stagger` are plain structs: construct outside the closure, mutate/sample inside using `ui.tick()`.
+11. **Two animation layers.** `ui.animate_bool(id, on)` / `ui.animate_value(id, target, ticks)` are `Context` methods with built-in state (linear, CSS-transition-like). `Tween`, `Spring`, `Keyframes`, `Sequence`, `Stagger` are plain structs: construct outside the closure, mutate/sample inside using `ui.tick()` (built with a tick count) or `ui.time()` (built with `over(.., Duration)`; `value_at` / `reset_at` / `tick_at`). Tick counts follow the frame rate; a `Duration` does not. Sampling one form with the other's methods panics in debug builds.
 12. **Button color overrides.** `ui.button(label).variant(ButtonVariant::Danger)` picks a theme-aware variant; `ui.button(label).colors(&WidgetColors::new().accent(c))` is a literal override; chaining both layers the colors on top of the variant.
 13. **Inline mode does not own the screen.** `run_inline(height, f)` reserves `height` rows below the cursor; other output still scrolls. No alt-screen, no F12 overlay in some terminals.
 14. **`cargo add superlighttui`** pulls in the `crossterm` default feature. Without it you lose `run()` / `run_inline()` / clipboard; keep `Backend`, `AppState`, `frame()`.
@@ -933,7 +971,7 @@ fn headless_snapshot_and_click() {
 17. **Modal traps focus.** Tab and Shift+Tab cycle only within the current modal; outside widgets are not reachable while the modal is open.
 18. **Breakpoint method naming.** `xs_w`, `sm_w`, `md_w`, `lg_w`, `xl_w`, `w_at(bp, v)` — the breakpoint is a **prefix** on the base name (not `w_xs`).
 19. **Hover needs `MouseMode::Hover`.** The mouse is on by default (`MouseMode::Drag`, or `Click` over SSH/mosh), so clicks, wheel, and drags work with plain `slt::run`, but pointer moves without a button held are only reported in `MouseMode::Hover`: `hovered`, group hover, and tooltips stay inert until you opt in. Over SSH, drags need an explicit `Drag`. Native terminal selection: Shift-drag in most terminals, or `MouseMode::Off`.
-20. **Focused text fields own their keys.** While `text_input` / `textarea` / a form field / an open command palette has focus, `ui.key('q')`, `ui.key_code(..)` and `ui.shortcut(..)` skip the keys the field edits with, in any call order. Chords (Ctrl/Super/Meta), Esc, Tab and F-keys still reach shortcuts; `ui.raw_key(c)` sees every press.
+20. **Focused text fields own their keys.** While `text_input` / `textarea` / a form field / an open command palette has focus, `ui.key('q')`, `ui.key_code(..)` and `ui.shortcut(..)` skip the keys the field edits with, in any call order. Chords (Ctrl/Super/Meta), Esc, Tab and F-keys still reach shortcuts; `ui.raw_key(c)` sees every press. A `textarea` owns Enter, Up and Down even one row high, so a search box above a list should be a `text_input` (Up / Down stay with the app while no suggestion popup is open, Enter reports `response.submitted`); `TextInputState::new().inline(true)` draws it as one borderless row ([Inline text input](widgets.md#inline-text-input)).
 21. **Builder arguments cannot borrow `ui`.** `ui.badge("ok").color(ui.theme().success)` does not compile because the builder already holds `&mut ui`. Bind first: `let ok = ui.theme().success; ui.badge("ok").color(ok);`. Same for `Text`, `Button`, `Stat`, `Help`, `Separator`, `ProgressBar`, `Slider`, `LineChart`.
 22. **Storing a builder result.** `let r = ui.button("Save");` keeps `ui` borrowed until `r` is last used. If you call `ui.` again before reading `r`, write `let r = ui.button("Save").show();` (an owned, `Copy` `Response`). The same applies to `vec![ui.button("a").show(), ...]` and returning a response from a closure.
 
@@ -1127,12 +1165,17 @@ async fn main() -> std::io::Result<()> {
 
 - Quit: `ui.quit()` (Ctrl+C also quits).
 - Read a key: `ui.key('q')`, `ui.key_code(KeyCode::Enter)`, `ui.key_mod('s', KeyModifiers::CONTROL)`.
-- Read a cross-frame multi-key chord (vi `gg`, leader keys like `<space>ff`): `ui.key_chord("gg")`. Buffers partial input across frames; resets on a mismatching key or after a timeout.
+- Read a cross-frame multi-key chord (vi `gg`, leader keys like `<space>ff`): `ui.key_chord("gg")`. Buffers partial input across frames; resets on a mismatching key or after a timeout (60 frames; `ui.key_chord_timeout(seq, ticks)` in frames, `ui.key_chord_within(seq, Duration)` in time).
+- Read a key release (Kitty keyboard protocol): `ui.key_release('c')`, `ui.key_code_release(KeyCode::Enter)`.
 - Mouse click position: `ui.mouse_down()` / `ui.mouse_pos()`.
 - Scroll: `ui.scroll_up()` / `ui.scroll_down()`.
 - Paste: `ui.paste()`.
 - Copy: `ui.copy_to_clipboard("...")`.
-- Current frame: `ui.tick()`.
+- Current frame: `ui.tick()`. Frame-clock time since the first frame: `ui.time()` (`Duration`, drives the `over` / `value_at` animations).
+- Toast without owning a `ToastState`: `ui.notify(msg, level)` (180 frames) or `ui.notify_for(msg, level, Duration::from_secs(2))`.
+- fzf-style `> query` prompt over a list: `TextInputState::new().inline(true)` in a `row` after `ui.text("> ")`; read Up / Down with `ui.key_code` ([recipe](widgets.md#inline-text-input)).
+- Long multi-select in a fixed space: `MultiSelectState::new(items).max_visible(8)`.
+- Show why a hot-reloaded theme file was not applied: `watcher.last_error()` (`theme-watch`).
 - Terminal size: `ui.width()`, `ui.height()`.
 - Current breakpoint: `ui.breakpoint()`.
 - Switch theme: `ui.set_theme(Theme::dracula())`.
@@ -1224,7 +1267,7 @@ something can change: input, resize, async messages, a resume, a due
 spinners, toasts, timers and tooltips request their own), or one follow-up
 frame after each of these. Otherwise it only polls input, so `tick` pauses.
 
-Diagnostics: F12 toggles an overlay showing container bounds and FPS. `ui.debug_enabled()` is `true` while it is on. `RunConfig::max_fps(Some(u32))` caps rendering. Synchronized output (DECSET 2026) is emitted automatically on supported terminals to avoid tearing.
+Diagnostics: F12 toggles an overlay showing container bounds and FPS. `ui.debug_enabled()` is `true` while it is on. `RunConfig::max_fps(Some(u32))` caps rendering. Synchronized output (DECSET 2026) is emitted automatically on supported terminals to avoid tearing; since 0.27.1 the begin/end pair is written only around a frame that writes something, so a frame that changes nothing writes no bytes. Ctrl+Z, or a `SIGTSTP` sent from outside, suspends between frames (Unix; `RunConfig::handle_suspend(false)` turns it off).
 
 ---
 
@@ -1258,10 +1301,10 @@ Diagnostics: F12 toggles an overlay showing container bounds and FPS. `ui.debug_
 
 ## 20. See also
 
-- Runnable example targets (`cargo run --example <name>`; `Cargo.toml` sets `autoexamples = false`, so only these 29 names work):
+- Runnable example targets (`cargo run --example <name>`; `Cargo.toml` sets `autoexamples = false`, so only these 33 names work):
   - Entry: `hello`, `counter`, `demo`, `color_picker`, `inline`, `async_demo` (needs `--features async`), `error_boundary_demo`.
   - Tours: `cookbook_tour`, `showcase_tour`, `text_tour`, `canvas_tour`, `system_tour` (needs `--features async`), `widgets_tour`, `interaction_tour`, `widgets_extra`.
-  - Standalone feature demos: `feature_showcase`, `anim`, `demo_fire`, `demo_game`, `demo_kitty_image`, `demo_raw_draw`.
+  - Standalone feature demos: `feature_showcase`, `anim`, `demo_fire`, `demo_game`, `demo_kitty_image`, `demo_raw_draw`, `code_editor`, `diff_viewer`, `menus`, `ratatui_bridge` (needs `--features ratatui`).
   - Tools and reports: `debug_selection`, `demo_key_test`, `mouse_probe`, `theme_hot_reload` (needs `--features theme-watch`), `perf_interactive`, `perf_regression`, `perf_audit`, `testing_report`.
   - Other files in `examples/` (`demo_dashboard`, `demo_cli`, `gauge`, `modal_trap`, ...) are source modules shown inside a tour or rendered by a test. See [Examples](examples.md) for the mapping.
 - Reference: [Widget Guide](widgets.md), [State API Guide](state.md), [AI guide](ai-guide.md), [Cookbook](cookbook.md), [Debugging](debugging.md), [Features](features.md), [Examples](examples.md), [Migration](migration.md).

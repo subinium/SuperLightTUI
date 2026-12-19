@@ -1,12 +1,10 @@
 //! Property test: `frame()` with a custom backend matches `TestBackend` for
 //! arbitrary event sequences.
 
-mod support;
-
 use proptest::prelude::*;
 use slt::{AppState, Context, EventBuilder, TestBackend};
 
-use support::{RecordingBackend, render_with_frame_backend};
+use crate::support::{RecordingBackend, render_with_frame_backend};
 
 fn render_counter(ui: &mut Context) {
     let count = ui.use_state(|| 0i32);

@@ -16,53 +16,18 @@
 //! plus whatever undo history they recorded. Compare a capped row with the
 //! `history=0` row of the same document to isolate the history share.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicI64, Ordering};
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
 use slt::event::Event;
 use slt::widgets::{TextInputState, TextareaState};
 use slt::{EventBuilder, KeyCode, KeyModifiers, TestBackend};
 
-struct TrackingAlloc;
-
-static LIVE: AtomicI64 = AtomicI64::new(0);
-
-// SAFETY: every method forwards to `System` with the caller's arguments; the
-// only addition is a lock-free atomic counter update, which never allocates.
-unsafe impl GlobalAlloc for TrackingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LIVE.fetch_add(new_size as i64 - layout.size() as i64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: TrackingAlloc = TrackingAlloc;
-
 const DOC_BYTES: usize = 1_000_000;
 const EDITS: usize = 150;
 
-fn live() -> i64 {
-    LIVE.load(Ordering::Relaxed)
+fn live() -> isize {
+    counting_alloc::live_bytes()
 }
 
 /// About `DOC_BYTES` of 40-glyph lines.
@@ -84,7 +49,7 @@ fn repeat(event: Event, count: usize) -> Vec<Event> {
     vec![event; count]
 }
 
-fn report(label: &str, before: i64, history_len: usize) {
+fn report(label: &str, before: isize, history_len: usize) {
     eprintln!(
         "RETAINED {label:<52} live_delta={:>12} history_len={history_len}",
         live() - before

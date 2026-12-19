@@ -305,8 +305,12 @@ impl Context {
 
     /// Render a dropdown select. Shows the selected item; expands on activation.
     ///
-    /// Returns `true` when the selection changed this frame.
-    /// Render a dropdown select widget.
+    /// Enter or Space (or a click) opens a list that floats below the
+    /// trigger. Up / Down and the mouse wheel over it move the highlight,
+    /// printable keys filter it, Enter or a click picks a row and Esc closes
+    /// it. A list longer than the panel scrolls to keep the highlighted row
+    /// visible. The response's `changed` is `true` when the selection
+    /// changed this frame.
     pub fn select(&mut self, state: &mut SelectState) -> Response {
         let colors = self.widget_theme.select;
         self.select_colored(state, &colors)
@@ -403,7 +407,9 @@ impl Context {
                 if button != MouseButton::Left || y < row_start || y >= row_end {
                     continue;
                 }
-                let row = (y - row_start) as usize;
+                // #511: rows are counted from the position drawn at the top
+                // of the panel last frame.
+                let row = state.scroll_offset() + (y - row_start) as usize;
                 if let Some(data_index) = state.filter_view().get(row) {
                     state.selected = data_index;
                     state.set_cursor(row);
@@ -411,6 +417,25 @@ impl Context {
                     state.filter.clear();
                     break;
                 }
+            }
+            // #511: the wheel over the open list moves the cursor, and the
+            // panel drawn later this frame scrolls to keep it visible.
+            if state.open {
+                let step = self.scroll_lines_per_event.max(1) as usize;
+                let last = state.filter_view().len().saturating_sub(1);
+                let mut consumed = Vec::new();
+                for (event_index, mouse) in self.mouse_events_in_rect(dropdown) {
+                    let cursor = state.cursor();
+                    match mouse.kind {
+                        MouseKind::ScrollUp => state.set_cursor(cursor.saturating_sub(step)),
+                        MouseKind::ScrollDown => {
+                            state.set_cursor(cursor.saturating_add(step).min(last))
+                        }
+                        _ => continue,
+                    }
+                    consumed.push(event_index);
+                }
+                self.consume_indices(consumed);
             }
         } else if let Some((_, clicks)) = self.left_clicks_for_interaction(interaction_id) {
             let mut consumed = Vec::new();
@@ -664,11 +689,15 @@ impl Context {
             q.push_str(&state.filter);
             q
         });
+        // The panel is `rect.height` rows tall, borders and the query row
+        // included, and clips its content. Only the rows it can show are
+        // emitted, which keeps a frame of a very long list as cheap as a
+        // frame of a short one; #511: they start where the cursor is visible.
+        let rows = (rect.height as usize).saturating_sub(2 + usize::from(query.is_some()));
+        let len = state.filter_view().len();
+        let start = state.scroll_to_cursor(len, rows);
+        let end = start.saturating_add(rows).min(len);
         let matches = state.filter_view();
-        // The panel is `rect.height` rows tall and clips its content, so no
-        // row past that can be seen. Leaving those out keeps a frame of a
-        // very long list as cheap as a frame of a short one.
-        let emitted = matches.len().min(rect.height as usize);
         let _ = self.floating_panel(rect, true, |ui| {
             if let Some(query) = query {
                 ui.styled(query, Style::new().fg(dim).italic());
@@ -677,7 +706,7 @@ impl Context {
                 ui.styled(NO_MATCHES, Style::new().fg(dim).dim());
                 return;
             }
-            for pos in 0..emitted {
+            for pos in start..end {
                 let Some(item) = matches.label(pos) else {
                     break;
                 };
@@ -814,6 +843,10 @@ impl Context {
     // ── multi-select ─────────────────────────────────────────────────
 
     /// Render a multi-select list. Space toggles, Up/Down navigates.
+    ///
+    /// Every option is drawn unless the state was built with
+    /// [`MultiSelectState::max_visible`](crate::widgets::MultiSelectState::max_visible),
+    /// which windows a long list around the cursor.
     pub fn multi_select(&mut self, state: &mut MultiSelectState) -> Response {
         if state.is_empty() {
             return Response::none();
@@ -854,11 +887,14 @@ impl Context {
 
         let (interaction_id, mut response) = self.begin_widget_interaction(focused);
 
+        // #511: rows map through the window drawn last frame; the
+        // `first-last / total` line below a windowed list is not an option.
+        let (drawn, windowed) = state.drawn_window();
         if let Some((rect, clicks)) = self.left_clicks_for_interaction(interaction_id) {
             let mut consumed = Vec::new();
             for (i, mouse) in clicks {
-                let clicked_idx = (mouse.y - rect.y) as usize;
-                if clicked_idx < state.len() {
+                let clicked_idx = drawn.start + (mouse.y - rect.y) as usize;
+                if clicked_idx < drawn.end {
                     multi_select_toggle(state, &mut flipped, clicked_idx);
                     state.cursor = clicked_idx;
                     consumed.push(i);
@@ -866,6 +902,25 @@ impl Context {
             }
             self.consume_indices(consumed);
         }
+        // #511: the wheel over a windowed list moves the cursor; an
+        // unbounded list leaves it to an enclosing `scrollable`.
+        if windowed && let Some(rect) = self.prev_hit_map.get(interaction_id).copied() {
+            let step = self.scroll_lines_per_event.max(1) as usize;
+            let last = state.len().saturating_sub(1);
+            let mut consumed = Vec::new();
+            for (i, mouse) in self.mouse_events_in_rect(rect) {
+                match mouse.kind {
+                    MouseKind::ScrollUp => state.cursor = state.cursor.saturating_sub(step),
+                    MouseKind::ScrollDown => {
+                        state.cursor = state.cursor.saturating_add(step).min(last);
+                    }
+                    _ => continue,
+                }
+                consumed.push(i);
+            }
+            self.consume_indices(consumed);
+        }
+        let (window, windowed) = state.visible_window();
 
         self.commands
             .push(Command::BeginContainer(BeginContainerArgs {
@@ -886,7 +941,13 @@ impl Context {
                 group_name: None,
             }));
 
-        for (idx, item) in state.items().iter().enumerate() {
+        for (idx, item) in state
+            .items()
+            .iter()
+            .enumerate()
+            .take(window.end)
+            .skip(window.start)
+        {
             let checked = state.selected.contains(&idx);
             let marker = if checked { "[x]" } else { "[ ]" };
             let is_cursor = idx == state.cursor;
@@ -904,6 +965,12 @@ impl Context {
             row.push(' ');
             row.push_str(item);
             self.styled(row, style);
+        }
+        if windowed {
+            self.styled(
+                format!("{}-{} / {}", window.start + 1, window.end, state.len()),
+                Style::new().fg(self.theme.text_dim).dim(),
+            );
         }
 
         self.commands.push(Command::EndContainer);

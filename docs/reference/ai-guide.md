@@ -31,7 +31,7 @@ Quick-start for AI coding agents working with SLT.
 
 ### "How do I animate something?"
 
-Animation types (`Tween`, `Spring`, `Keyframes`, `Sequence`, `Stagger`) are standalone structs, not Context methods. Compute values with `tick()` and pass them to style/layout methods. See `docs/guide/07-animation.md`.
+Animation types (`Tween`, `Spring`, `Keyframes`, `Sequence`, `Stagger`) are standalone structs, not Context methods. Compute values and pass them to style/layout methods. Built with a tick count (`Tween::new(from, to, 30)`) they are sampled with `value(ui.tick())` and their length follows the tick rate; built with a `Duration` (`Tween::over(from, to, Duration::from_millis(500))`, since 0.27.1) they are sampled with `value_at(ui.time())` and last the same at any tick rate. Prefer the `Duration` form when the length matters. See [Frames or time](../guide/07-animation.md#frames-or-time)..
 
 ### "Where are the color palettes?"
 
@@ -70,6 +70,10 @@ The original `use_state` / `use_memo` order rule still holds — only the id-key
 
 Use `key(c)`, `key_code(code)`, or `key_mod(c, mods)`. For modal-aware shortcuts use the regular versions. For global shortcuts that bypass modals, use `raw_key_code()` or `raw_key_mod()`. Check global shortcuts **after** rendering widgets: `key*` only sees events no widget has consumed yet, so a `ui.key('q')` check placed before a focused `text_input` fires even while the user types `q` into the field. For multi-key chords that span frames (vi `gg`, leader keys like `<space>ff`) use `key_chord("gg")` — it buffers partial input across frames and times out on inactivity.
 
+
+### "My search box swallows Up / Down / Enter"
+
+A focused `textarea` owns Enter, Up and Down even when it is one row high, so a result list below it cannot be navigated. Use `text_input`: while focused it leaves Up / Down to `ui.key_code(..)` (unless its suggestion popup is open) and reports Enter as `response.submitted`. `TextInputState::new().inline(true)` (0.27.1) draws it as one borderless row for an fzf-style `> query` prompt; see [Inline text input](widgets.md#inline-text-input).
 
 ### "Why doesn't hover (or a tooltip) do anything?"
 

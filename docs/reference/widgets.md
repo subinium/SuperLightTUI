@@ -236,12 +236,12 @@ All return `Response` (or a builder that derefs to it). Stateful widgets have a 
 | `toggle(label, on)` | `&mut bool` | Toggle switch. Variant: `toggle_colored(...)` |
 | `slider(label, value, range)` | `&mut f64`, `RangeInclusive<f64>` | Horizontal slider; `Slider` builder (default step = `span / 20`, `.step(1.0)` sets it explicitly) |
 | `number_input(state)` | `NumberInputState` | Editable integer or floating-point stepper |
-| `text_input(state)` | `TextInputState` | Single-line text input. Variant: `text_input_colored(...)` |
+| `text_input(state)` | `TextInputState` | Single-line text input in a rounded box. Build the state with `.inline(true)` (0.27.1) for one borderless row, e.g. a `> query` prompt; see [Inline text input](#inline-text-input). Variant: `text_input_colored(...)` |
 | `textarea(state, visible_rows)` | `TextareaState` | Multi-line text editor |
 | `code_editor(state)` | `CodeEditorState` | Builder (renders on Drop, `.show()` returns `Response`; `changed` when the text changed). Editable code field on a `TextareaState` (same keys, selection, clipboard and undo / redo) with a right-aligned line-number gutter (`.line_numbers(false)` hides it), syntax highlighting from `CodeEditorState::lang("rust")` (needs the `syntax-*` feature; plain text otherwise, same editing), current-line tint (`.current_line(false)`), bracket-match highlight (`.bracket_match(false)`), horizontal scrolling or `.wrap(true)`, `.h(rows)`, `.w(cols)`. Tab inserts spaces to the next tab stop (`CodeEditorState::tab_width`, `hard_tabs`), Tab / Shift+Tab indent / dedent a multi-line selection, Enter keeps the indentation (one level more after `{`, `(`, `[`), PageUp / PageDown page. While focused it owns Tab (`tab_indents(false)` gives it back to focus traversal). Only visible rows render and only the highlight chunk containing an edit is re-highlighted |
-| `select(state)` | `SelectState` | Dropdown select; the open list floats over the content below (above near the bottom edge). Variant: `select_colored(...)` |
+| `select(state)` | `SelectState` | Dropdown select; the open list floats over the content below (above near the bottom edge). Up / Down and the mouse wheel over it move the highlight, typing filters, and a list longer than the panel scrolls to keep the highlighted row visible (only the visible rows render). Variant: `select_colored(...)` |
 | `radio(state)` | `RadioState` | Radio button group. Variant: `radio_colored(...)` |
-| `multi_select(state)` | `MultiSelectState` | Multi-select checkbox list |
+| `multi_select(state)` | `MultiSelectState` | Multi-select checkbox list. Draws every option unless the state is built with `.max_visible(rows)` (0.27.1), which shows a window of `rows` options that follows the cursor plus a dim `first-last / total` line; clicks and the mouse wheel work through the window |
 | `tabs(state)` | `TabsState` | Tab bar. Variant: `tabs_colored(...)` |
 | `list(state)` | `ListState` | Self-scrolling list with selection: draws only the rows that fit the height its parent leaves (the terminal height at the top level) and keeps the selected row in view. Variant: `list_colored(...)` |
 | `table(state)` | `TableState` | Data table with sorting, pagination, filtering. Unpaged tables scroll their body under a pinned header and keep the focused row in view. Variant: `table_colored(...)` |
@@ -249,9 +249,9 @@ All return `Response` (or a builder that derefs to it). Stateful widgets have a 
 | `directory_tree(state)` | `DirectoryTreeState` | Filesystem tree |
 | `calendar(state)` | `CalendarState` | Month calendar with date selection |
 | `paginator(state)` | `PaginatorState` | Standalone page navigation for arbitrary data |
-| `file_picker(state)` | `FilePickerState` | File browser dialog |
+| `file_picker(state)` | `FilePickerState` | File browser dialog. Reads the directory on the frame thread unless the state is built with `.background_scan(true)` (0.27.1), which scans on a worker thread and shows `(loading)` meanwhile |
 | `color_picker(state)` | `ColorPickerState` | Palette grid with optional hex-entry mode |
-| `command_palette(state)` | `CommandPaletteState` | Modal fuzzy-search command palette |
+| `command_palette(state)` | `CommandPaletteState` | Modal fuzzy-search command palette; the list scrolls to keep the selection visible, the wheel moves it, a click runs a command |
 | `virtual_list(state, visible_height, f)` | `ListState` | Virtualized list — only renders visible rows |
 
 `list` and unpaged `table` size themselves to the content height left below
@@ -269,6 +269,41 @@ if ui.tabs(&mut tabs).changed {
 }
 ```
 
+### Inline text input
+
+`TextInputState::new().inline(true)` draws a `text_input` as a single row with
+no border and no padding. It fills the width it is laid out in (the rest of the
+line inside a `row`, the full width in a column), scrolls a long value to keep
+the cursor visible, and edits, selects and handles wide graphemes like the
+boxed input. Focus shows as the caret.
+
+Its key ownership is the boxed input's: while focused it owns printable keys,
+Backspace, Delete, Left, Right, Home and End, so `ui.key_code(KeyCode::Up)` /
+`Down` keep working and Enter reports `Response::submitted`. (While a
+suggestion popup is open, Up, Down, Tab, Enter and Esc drive the popup
+instead.) Use it instead of a one-row `textarea` for a search or command line
+above a result list: a `textarea` owns Enter, Up and Down (see
+[Shortcuts vs focused inputs](../guide/03-patterns.md#shortcuts-vs-focused-inputs)).
+
+<!-- slt-check: {"name":"widgets_inline_prompt","features":[],"context":"ui","setup":"let mut query = TextInputState::with_placeholder(\"filter\").inline(true);\nlet items = [\"alpha\", \"beta\", \"gamma\"];\nlet mut selected = 0usize;"} -->
+```rust
+// fzf-style prompt over a result list
+let _ = ui.row(|ui| {
+    ui.text("> ").bold();
+    let _ = ui.text_input(&mut query);
+});
+if ui.key_code(KeyCode::Down) {
+    selected = (selected + 1).min(items.len() - 1);
+}
+if ui.key_code(KeyCode::Up) {
+    selected = selected.saturating_sub(1);
+}
+for (i, item) in items.iter().enumerate() {
+    let marker = if i == selected { "▸ " } else { "  " };
+    ui.text(format!("{marker}{item}"));
+}
+```
+
 ---
 
 ## Feedback & Progress
@@ -279,7 +314,8 @@ if ui.tabs(&mut tabs).changed {
 | `progress_bar(ratio, width)` | `ProgressBar` | — | Fixed-width progress bar. Chain `.color(color)` |
 | `spinner(state)` | `Response` | `SpinnerState` | Animated spinner (dots, line, etc.) |
 | `toast(state)` | `&mut Self` | `ToastState` | Render active toast notifications |
-| `notify(message, level)` | `()` | — | Fire-and-forget toast. `ToastLevel`: `Info`, `Success`, `Warning`, `Error` |
+| `notify(message, level)` | `()` | — | Fire-and-forget toast for 180 frames. `ToastLevel`: `Info`, `Success`, `Warning`, `Error` |
+| `notify_for(message, level, duration)` | `()` | — | `notify` for a `Duration` of frame-clock time, the same at any tick rate |
 
 ---
 
@@ -360,6 +396,7 @@ These are not widgets but essential `Context` methods for state, input, and envi
 |---|---|---|
 | `use_state(init)` | `State<T>` | Persistent state across frames, keyed by call order. Read with `.get(ui)`, mutate with `.get_mut(ui)` |
 | `use_state_keyed(id, init)` / `use_state_keyed_default::<T>(id)` | `State<T>` | Same, keyed by an id (`&'static str` or `String`), so safe inside `if`/`match`/loops |
+| `remove_state_keyed(id)` / `retain_state_keyed(keep)` | `bool` / `usize` | Release keyed slots (one id / every id `keep` rejects); `keyed_state_count()` reports the live ones |
 | `use_memo(deps, compute)` | `Memo<T>` | Memoized computation; read with `.get(ui)` / `.copied(ui)` |
 
 ### Focus & interaction
@@ -388,6 +425,7 @@ These are not widgets but essential `Context` methods for state, input, and envi
 | `raw_key_mod(c, mods)` | `bool` | Char + modifier, ignoring consumed state |
 | `key_chord(seq)` | `bool` | Cross-frame multi-key sequence (vi `gg`, leader keys); buffers partial input and times out on inactivity |
 | `key_chord_timeout(seq, ticks)` | `bool` | `key_chord` with an explicit per-call timeout in ticks |
+| `key_chord_within(seq, duration)` | `bool` | `key_chord` with a timeout in frame-clock time, the same at any tick rate |
 | `key_release(c)` | `bool` | Char key released |
 | `key_code_release(code)` | `bool` | KeyCode released |
 
@@ -425,6 +463,7 @@ These are not widgets but essential `Context` methods for state, input, and envi
 | `height()` | `u32` | Terminal height in rows |
 | `breakpoint()` | `Breakpoint` | Responsive breakpoint (`Xs`, `Sm`, `Md`, `Lg`, `Xl`) |
 | `tick()` | `u64` | Frame counter |
+| `time()` | `Duration` | Frame-clock time since the first frame, for the `Duration` animation forms |
 | `debug_enabled()` | `bool` | Whether debug mode is active |
 | `set_scroll_speed(lines)` | — | Set scroll speed |
 | `scroll_speed()` | `u32` | Current scroll speed |
@@ -435,14 +474,14 @@ These are not widgets but essential `Context` methods for state, input, and envi
 
 | Widget | State type | Key fields / methods |
 |---|---|---|
-| `text_input` | `TextInputState` | `.value: String`, `.cursor: usize`, `.placeholder`, `::with_placeholder(s)`, `::password()`, `.clear()`, `.set_value(s)`, `.selection()`, `.selected_text()`, `.select_all()`, `.suggestions: Vec<String>`, `.matched_suggestions()` |
+| `text_input` | `TextInputState` | `.value: String`, `.cursor: usize`, `.placeholder`, `::with_placeholder(s)`, `::password()`, `.inline(true)`, `.clear()`, `.set_value(s)`, `.selection()`, `.selected_text()`, `.select_all()`, `.suggestions: Vec<String>`, `.matched_suggestions()` |
 | `textarea` | `TextareaState` | `.lines: Vec<String>`, `.cursor_row`, `.cursor_col`, `.wrap_width: Option<u32>`, `.max_length`, `.selection()`, `.selected_text()`, `.select_all()` |
 | `code_editor` | `CodeEditorState` | `::new(source)`, `.lang("rust")`, `.tab_width(n)`, `.hard_tabs(bool)`, `.tab_indents(bool)`, `.auto_indent(bool)`, `.value()`, `.set_value(s)`, `.lines()`, `.cursor()`, `.set_cursor(row, col)`, `.textarea()` / `.textarea_mut()` |
 | `select` | `SelectState` | `.items()`, `.set_items(...)`, `.selected`, `.open`, `.filter` |
 | `context_menu` | `MenuState` | `::new(items)`, `.items: Vec<MenuItem>`, `.is_open()`, `.open_at(rect)`, `.close()`, `.cursor()`; `MenuItem::new(id, label)`, `::separator()`, `::submenu(id, label, children)`, `.shortcut(hint)`, `.disabled(bool)` |
 | `menu_bar` | `MenuBarState` | `::new([(title, items)])`, `.menus`, `.is_active()`, `.is_open()`, `.selected()`, `.close()` |
 | `radio` | `RadioState` | `.items: Vec<String>`, `.selected: usize` |
-| `multi_select` | `MultiSelectState` | `.items()`, `.set_items(...)`, `.cursor`, `.selected` |
+| `multi_select` | `MultiSelectState` | `.items()`, `.set_items(...)`, `.cursor`, `.selected`, `.max_visible(rows)` |
 | `tabs` | `TabsState` | `.labels: Vec<String>`, `.selected: usize`, `::new(labels)` |
 | `list` | `ListState` | `.items()`, `.item(index)`, `.set_items(...)`, `.filter()`, `.set_filter(...)`, `.selected_item()`, `.selected_index()`, `.set_selected_index(...)`, `.remove_selected()` |
 | `table` | `TableState` | `.headers()`, `.rows()`, `.set_headers(...)`, `.set_rows(...)`, `.filter()`, `.selected_row()`, `.selected_index()`, `.set_selected_index(...)`, `.remove_selected()`, `.sort_column`, `.page`, `.page_size` |
@@ -451,7 +490,7 @@ These are not widgets but essential `Context` methods for state, input, and envi
 | `calendar` | `CalendarState` | `.year`, `.month`, `.selected_date()`, `.selected_range()`, `.selected_time()` |
 | `number_input` | `NumberInputState` | `.value`, `.min`, `.max`, `.step`, `.integer`, `.normalize()`, `.clamped()` |
 | `paginator` | `PaginatorState` | `.total_items`, `.per_page`, `.page`, `.style`, `.page_bounds()` |
-| `file_picker` | `FilePickerState` | `.current_dir`, `.selected_file()`, `.scan_status()`, `.scan_errors()`, `.retry()` |
+| `file_picker` | `FilePickerState` | `.current_dir`, `.selected_file()`, `.scan_status()`, `.scan_errors()`, `.retry()`, `.background_scan(on)` |
 | `color_picker` | `ColorPickerState` | `.colors`, `.columns`, `.selected`, `.mode`, `.selected()` |
 | `command_palette` | `CommandPaletteState` | `.commands()`, `.set_commands(...)`, `.open`, `.input`, `.last_selected` |
 | `scroll` | `ScrollState` | `.offset`, `.offset_x`, `.dragging`, `.content_height()`, `.viewport_height()`, `.progress_ratio()` |
@@ -592,7 +631,7 @@ Received in `ui.canvas(w, h, |cv| { ... })`. Coordinates are in pixel space (col
 | `src/context/widgets/display/status.rs` | `breadcrumb`, `accordion`, `divider_text`, `definition_list`, `empty_state`, `key_hint`, `stat_trend` (+ `status/builders.rs`: `help`, `badge`, `stat`) |
 | `src/context/widgets/layout.rs` | `col`, `row`, `line`, `line_wrap`, `group`, `container`, `scrollable`, `scrollbar`, `bordered` (+ `layout/separator.rs`, `layout/grid.rs`, `layout/split.rs`, `layout/gutter.rs`) |
 | `src/context/widgets/overlay.rs` | `modal`, `modal_with`, `ModalOpts`, `overlay`, `overlay_at`, `tooltip`, `Anchor` (+ `overlay/popover.rs` (`popover`, `Placement`), `overlay/menu.rs` (`context_menu`, `menu_bar`)) |
-| `src/context/widgets/commanding.rs` | `screen`, `push_screen`, `pop_screen`, `command_palette`, `key_chord` |
+| `src/context/widgets/commanding.rs` | `screen`, `push_screen`, `pop_screen`, `remove_screen_state`, `retain_screen_state`, `command_palette`, `key_chord`, `key_chord_within` |
 | `src/context/widgets/text_input.rs` | `text_input`, `text_input_colored`, `form`, `form_field`, `form_submit` (+ `text_input/textarea.rs`, `text_input/number_input.rs`, `text_input/code_editor.rs` (`code_editor`)) |
 | `src/context/widgets/feedback.rs` | `spinner`, `toast`, `alert`, `confirm` (+ `feedback/slider.rs`, `feedback/progress.rs` (`progress`, `progress_bar`), `feedback/gauge.rs`) |
 | `src/context/widgets/selection.rs` | `tabs`, `checkbox`, `toggle`, `select`, `radio`, `multi_select`, `color_picker` (+ `selection/button.rs`) |

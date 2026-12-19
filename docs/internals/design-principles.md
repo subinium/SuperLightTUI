@@ -988,6 +988,10 @@ Functions that create instances.
 - `Type::default()` — when `Default` is implementable.
 - `Type::new(args)` — minimal required config.
 - `Type::with_X(arg)` — narrow construction variant.
+- `Type::over(.., duration)` — the `Duration` twin of a `new` whose length
+  counts rendered frames (0.27.1, #508): `Tween::over`, `Keyframes::over`,
+  `Stagger::over`. A builder step that appends a timed segment takes the same
+  word: `Sequence::then` / `Sequence::then_over`.
 
 **Examples**:
 ```rust
@@ -995,6 +999,8 @@ TextInputState::default();
 TextInputState::with_placeholder("Search...");
 SplitPaneState::new(0.5);
 TabsState::new(vec!["Files", "Settings"]);
+Tween::new(0.0, 1.0, 30);                          // 30 rendered frames
+Tween::over(0.0, 1.0, Duration::from_millis(500)); // 500 ms of frame-clock time
 ```
 
 ### Suffix Patterns
@@ -1012,6 +1018,9 @@ TabsState::new(vec!["Files", "Settings"]);
 | `_minmax` | min/max bounds variant | `w_minmax(10, 30)` |
 | `_gap` | gap value on a container builder | `ContainerBuilder::row_gap(g)` |
 | `_with` | the base call plus an extra **closure** parameter | `error_boundary_with(f, fallback)`, `table_with(state, cell)`, `bar_chart_with(.., configure)` |
+| `_at` | the tick-driven method driven by frame-clock time instead: takes the `Duration` from `ui.time()` where the base takes `ui.tick()` | `Tween::value_at(ui.time())`, `reset_at`, `Stagger::is_all_done_at`, `Spring::tick_at` |
+| `_within` | the base call with a timeout given as a `Duration` | `key_chord_within(seq, d)` (vs `key_chord_timeout(seq, ticks)`) |
+| `_for` | the base call that lasts, or waits, a given `Duration` | `notify_for(msg, level, d)`, `Stagger::delay_for(d)` (vs `delay(ticks)`) |
 | `State` | Layer 4 state type | `TextInputState` |
 | `Response` | Layer 5 response type | `BreadcrumbResponse` |
 | `Opts` | options struct (replaces 4+ positional args; [Rule 3](#rule-3-options-struct-when-public-function-takes-4-args)) | `GutterOpts` |
@@ -1139,6 +1148,11 @@ function context.
 - `w`, `h` — width, height in cells (SLT uses cells, not pixels)
 - `cap` — capacity
 - `cnt` — forbidden; use `count` or `n`
+- `*_ticks` — a length in rendered frames (`duration_ticks`, `timeout_ticks`);
+  its wall-clock length follows the tick rate
+- `duration`, `timeout`, `delay` typed `std::time::Duration` — a length on the
+  frame clock (`ui.time()`), the same at any tick rate; the method carries one
+  of the `over` / `_at` / `_within` / `_for` shapes above
 
 #### References to `Context` / `ui`
 

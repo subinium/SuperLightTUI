@@ -5,7 +5,7 @@ description: Build Rust TUI apps with SuperLightTUI v0.27 (immediate-mode termin
 
 # SuperLightTUI (SLT) Authoring Skill
 
-Targets SLT v0.27.0. Verify every API against `src/` before using it.
+Targets SLT v0.27.1. Verify every API against `src/` before using it.
 
 ## Two runtime rules agents get wrong
 
@@ -23,6 +23,7 @@ Targets SLT v0.27.0. Verify every API against `src/` before using it.
    if ui.shortcut(KeyCode::Char('q'), KeyModifiers::NONE) { ui.quit(); } // safe before the input
    ui.text_input(&mut search);                                   // typing 'q' inserts it
    ```
+   A `textarea` owns Enter, Up and Down even one row high, so never use a one-row `textarea` as a search or command prompt above a list. Use `text_input`: Up / Down reach `ui.key_code(..)` (unless its suggestion popup is open) and Enter reports `response.submitted`. `TextInputState::new().inline(true)` (0.27.1) draws it as one borderless row for an fzf-style `> query` line; recipe in `docs/reference/widgets.md#inline-text-input`.
 
 ## Mental model
 
@@ -125,6 +126,9 @@ ui.select(&mut SelectState);          ui.radio(&mut RadioState);
 ui.multi_select(&mut MultiSelectState);
 ui.file_picker(&mut FilePickerState); ui.calendar(&mut CalendarState);
 ui.text_input(&mut TextInputState);   ui.textarea(&mut TextareaState, rows);  // textarea takes rows
+// State builders (0.27.1): TextInputState::new().inline(true)       — one borderless row
+//                          MultiSelectState::new(items).max_visible(8) — windowed long list
+//                          FilePickerState::new(dir).background_scan(true) — worker-thread scan
 ui.code_editor(&mut CodeEditorState).show();                                  // builder; highlight needs syntax-*
 ui.rich_log(&mut RichLogState);       ui.command_palette(&mut CommandPaletteState);
 ui.toast(&mut ToastState);            ui.spinner(&SpinnerState);              // toast returns &mut Self; spinner is &, not &mut
@@ -253,7 +257,7 @@ For mouse hit-testing call `ui.interaction()` (no arguments) immediately before 
 - **Scroll containers follow focus.** `ui.scrollable(&mut scroll)` reveals the newly focused child (Tab into an off-screen field scrolls it into view). `ScrollState::follow_focus` is a public `bool`, default `true`; set `scroll.follow_focus = false` for application-controlled scrolling.
 - **Forms with geometry.** `ui.form_field(&mut field)` stays chainable (`&mut Self`). `ui.form_field_response(&mut field) -> FormFieldResponse` returns `response` (field-level flags, also via `Deref`), `input` (the input's own response) and `layout_rect: Option<Rect>` (previous-frame full border box).
 - **Full vs clipped rects.** `Response.rect` is the clipped hit rect. `ui.focused_layout_rect()` and `ui.measured_layout_rect("name")` return the previous frame's full layout box (before scroll offset and clipping), `None` on frame 1 or after resize.
-- **Headless time.** `TestBackend` ticks advance per frame; use `tb.advance_time(Duration::ZERO)` for a fixed clock. `has_pending_input()` reports input queued behind a Tab group (custom loops on `AppState` too).
+- **Headless time.** `TestBackend` ticks advance per frame; use `tb.advance_time(Duration::ZERO)` for a fixed clock, after which `ui.time()` moves only when the test calls `advance_time(d)`. `has_pending_input()` reports input queued behind a Tab group (custom loops on `AppState` too). `EventBuilder::key_code_release(KeyCode::Enter)` (0.27.1) builds a release of any key for `ui.key_code_release(..)`.
 - **Bounded canvas.** `ui.try_canvas(w, h, |cv| ..) -> Result<Response, CanvasError>`; `ui.canvas_with(&mut canvas, |cv| ..)` reuses storage across frames.
 
 ## Authoring workflow
@@ -310,6 +314,7 @@ Red flags that mean STOP: "Probably fine", "Just a docs change", "CI will catch 
 - **Calling `ui.interaction(rect)` or `available_key_presses()`.** `interaction()` takes no arguments; `available_key_presses` is crate-private. Use `key_presses_when(focused)` + `consume_event(i)`.
 - **Stale removed APIs.** `gauge_w`, `gauge_colored`, `line_gauge_with`, `breadcrumb_sep`, `LineGaugeOpts`, `HighlightRange::single`, `label_owned` are GONE in v0.20. Use the builder forms.
 - **`Response.rect` on frame 1.** Zero `Rect`. Guard with `ui.tick() > 0`.
+- **Tick counts used as durations.** `Tween::new(.., 30)`, `Keyframes::new(60)`, `ui.notify(..)` (180 frames) and `ui.key_chord_timeout(seq, ticks)` count rendered frames, so they stretch with `RunConfig::tick_rate(Duration::from_millis(100))` or slow frames. For a fixed time (0.27.1) build with a `Duration` and sample with `ui.time()`: `Tween::over(from, to, d)` + `reset_at` / `value_at`, `Keyframes::over(d)`, `Sequence::then_over(..)`, `Stagger::over(..).delay_for(d)`, `Spring::tick_at(ui.time())`, `ui.notify_for(msg, level, d)`, `ui.key_chord_within(seq, d)`. One animation uses one timeline; `value(tick)` on an `over` animation panics in debug builds. See `docs/guide/07-animation.md#frames-or-time`.
 - **`use_state()` inside `if`/`match`/`for`.** Use `use_state_keyed(id, init)` (`&'static str` or runtime `String` id). `use_state_named` is deprecated (same slot).
 - **Deprecated 0.26 forms.** Do not write `button_with` / `button_colored`, `badge_colored`, `stat_colored`, `separator_colored`, `progress_bar_colored`, `line_chart_colored`, `help_colored`, `slider_with`, `grid_with`, `use_state_named`; use the builder methods above. Removed outright: `.pad`, `.min_width`-style container setters, `ui.row_gap(n, f)` / `ui.col_gap(n, f)` (use `container().gap(n)`), `key_seq`, `code_block_lang` / `code_block_numbered*`, f32 color methods. See `docs/reference/migration.md` (v0.25 → v0.26).
 - **Holding a builder across `ui` calls.** `let r = ui.button("x"); ui.text(".."); r.clicked` does not compile; write `ui.button("x").show()`.
@@ -325,7 +330,7 @@ Red flags that mean STOP: "Probably fine", "Just a docs change", "CI will catch 
 
 ## Reference examples (skill should reference these by file:line)
 
-Only Cargo-listed targets are runnable (`cargo run --example <name>`; 29 targets, auto-discovery is off). Every other file under `examples/` is compiled as a module of a tour target or test (`#[path = ...] mod`), so all of them are type-checked by `cargo check --all-targets --all-features`; `tests/docs_contract.rs` enforces that no example source is left uncompiled.
+Only Cargo-listed targets are runnable (`cargo run --example <name>`; 33 targets, auto-discovery is off). Every other file under `examples/` is compiled as a module of a tour target or test (`#[path = ...] mod`), so all of them are type-checked by `cargo check --all-targets --all-features`; `tests/docs_contract.rs` enforces that no example source is left uncompiled.
 
 | Domain | Reference file | Compiled via | Key shape |
 |---|---|---|---|

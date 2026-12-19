@@ -4,10 +4,14 @@
 //! Rendered by `context/widgets/commanding.rs`.
 
 /// Default tick budget (~1s at 60Hz) after which a partially-typed chord
-/// is abandoned. Matches the tick clock used by notifications/animation.
+/// is abandoned. Counted in rendered frames, like the tick-based
+/// notifications and animations, so its wall-clock length follows the frame
+/// rate.
 ///
 /// Override per call site with
-/// [`Context::key_chord_timeout`](crate::Context::key_chord_timeout).
+/// [`Context::key_chord_timeout`](crate::Context::key_chord_timeout), or use
+/// [`Context::key_chord_within`](crate::Context::key_chord_within) for a
+/// timeout in time.
 pub const DEFAULT_CHORD_TIMEOUT_TICKS: u64 = 60;
 
 /// Cross-frame partial-sequence buffer for
@@ -50,8 +54,30 @@ pub(crate) struct ArmedChord {
     pub(crate) matched: usize,
     /// Tick of the most recent matching key.
     pub(crate) last_tick: u64,
-    /// Ticks after `last_tick` at which the prefix is abandoned.
-    pub(crate) timeout_ticks: u64,
+    /// Frame-clock time of the most recent matching key.
+    pub(crate) last_time: std::time::Duration,
+    /// How long after the most recent matching key the prefix is abandoned.
+    pub(crate) timeout: ChordTimeout,
+}
+
+/// A chord timeout counted in rendered frames or in frame-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChordTimeout {
+    /// [`Context::key_chord_timeout`](crate::Context::key_chord_timeout).
+    Ticks(u64),
+    /// [`Context::key_chord_within`](crate::Context::key_chord_within).
+    Time(std::time::Duration),
+}
+
+impl ChordTimeout {
+    /// Whether this timeout has passed at `tick` / frame-clock `time` for a
+    /// prefix whose last key matched at `chord.last_tick` / `last_time`.
+    pub(crate) fn passed(self, chord: &ArmedChord, tick: u64, time: std::time::Duration) -> bool {
+        match self {
+            Self::Ticks(ticks) => tick.saturating_sub(chord.last_tick) > ticks,
+            Self::Time(timeout) => time.saturating_sub(chord.last_time) > timeout,
+        }
+    }
 }
 
 impl ChordState {
@@ -61,9 +87,9 @@ impl ChordState {
     /// prefix whose call site is no longer reached (a modal took over, the
     /// screen changed) must still expire, or an idle-skipping run loop keeps
     /// rendering for it forever.
-    pub(crate) fn expire(&mut self, tick: u64) {
+    pub(crate) fn expire(&mut self, tick: u64, time: std::time::Duration) {
         self.armed
-            .retain(|armed| tick.saturating_sub(armed.last_tick) <= armed.timeout_ticks);
+            .retain(|armed| !armed.timeout.passed(armed, tick, time));
     }
 }
 
@@ -84,6 +110,12 @@ pub struct CommandPaletteState {
     /// Check this after `response.changed` is true.
     pub last_selected: Option<usize>,
     selected: usize,
+    /// Position in the matches of the first row shown (#511). The palette
+    /// scrolls it so the selected row stays within the rows that fit.
+    scroll_offset: usize,
+    /// Tick of the frame that last drew the list. The pointer is matched
+    /// against those rows only when that was the previous frame.
+    drawn_tick: Option<u64>,
     /// Matches of the last `input` value that was filtered. Avoids running
     /// `fuzzy_score` over every command on each use within a frame, and on
     /// every frame the query stays the same.
@@ -124,6 +156,8 @@ impl CommandPaletteState {
             open: false,
             last_selected: None,
             selected: 0,
+            scroll_offset: 0,
+            drawn_tick: None,
             filter_cache: None,
         }
     }
@@ -164,6 +198,7 @@ impl CommandPaletteState {
     fn synchronize_commands(&mut self) {
         self.filter_cache = None;
         self.selected = 0;
+        self.scroll_offset = 0;
         self.last_selected = self
             .last_selected
             .filter(|&index| index < self.commands.len());
@@ -176,6 +211,7 @@ impl CommandPaletteState {
             self.input.clear();
             self.cursor = 0;
             self.selected = 0;
+            self.scroll_offset = 0;
             self.filter_cache = None;
         }
     }
@@ -317,6 +353,33 @@ impl CommandPaletteState {
 
     pub(crate) fn set_selected(&mut self, s: usize) {
         self.selected = s;
+    }
+
+    pub(crate) fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Whether the list was drawn on the frame before the one at `tick`.
+    pub(crate) fn drawn_before(&self, tick: u64) -> bool {
+        self.drawn_tick == Some(tick.wrapping_sub(1))
+    }
+
+    pub(crate) fn mark_drawn(&mut self, tick: u64) {
+        self.drawn_tick = Some(tick);
+    }
+
+    /// Scroll the least that shows the selected row among `rows` rows out of
+    /// `len` matches, without leaving rows empty at the bottom of a list
+    /// that is longer than the window.
+    pub(crate) fn scroll_to_selected(&mut self, rows: usize, len: usize) {
+        let rows = rows.max(1);
+        let mut offset = self.scroll_offset.min(len.saturating_sub(rows));
+        if self.selected < offset {
+            offset = self.selected;
+        } else if self.selected >= offset + rows {
+            offset = self.selected + 1 - rows;
+        }
+        self.scroll_offset = offset;
     }
 }
 

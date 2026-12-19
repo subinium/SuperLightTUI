@@ -14,6 +14,12 @@ use super::*;
 /// the queue never holds more than [`ToastState::MAX_MESSAGES`] entries, so
 /// pushing toasts while their screen is not being rendered cannot accumulate
 /// them.
+///
+/// Durations are counted in rendered frames ([`Context::tick`](crate::Context::tick)),
+/// so a toast's wall-clock length follows the frame rate: 30 ticks is about
+/// half a second at the default 16 ms tick rate and three seconds at 100 ms.
+/// For a toast that lasts a fixed time at any tick rate, use
+/// [`Context::notify_for`](crate::Context::notify_for).
 #[derive(Debug, Clone)]
 pub struct ToastState {
     /// Active toast messages, ordered oldest-first.
@@ -29,7 +35,7 @@ pub struct ToastMessage {
     pub level: ToastLevel,
     /// The tick at which this message was created.
     pub created_tick: u64,
-    /// How many ticks the message remains visible.
+    /// How many rendered frames (ticks) the message remains visible.
     pub duration_ticks: u64,
 }
 
@@ -121,7 +127,8 @@ impl ToastState {
 
     /// Push a toast with a custom level and duration.
     ///
-    /// `tick` is the current frame tick ([`Context::tick`](crate::Context::tick)).
+    /// `tick` is the current frame tick ([`Context::tick`](crate::Context::tick))
+    /// and `duration_ticks` counts rendered frames.
     /// Messages that have already expired at `tick` are removed first, and
     /// the oldest messages are dropped once the queue would exceed
     /// [`Self::MAX_MESSAGES`]: the queue stays bounded even when nothing

@@ -1,53 +1,23 @@
 //! Regression tests for the render core: cell storage, the diff flush, text
 //! truncation, and the geometry and chart-axis helpers around them.
 //!
-//! Allocation counts use a counting global allocator scoped to the measuring
-//! thread, so the tests stay exact when the harness runs them in parallel.
+//! Allocation counts use the shared counting global allocator
+//! (`tests/support/counting_alloc.rs`), scoped to the measuring thread, so
+//! the tests stay exact when the harness runs them in parallel.
 
 #![allow(clippy::unwrap_used)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
 use slt::{Buffer, HalfBlockImage, Rect, Style, TestBackend};
 use unicode_width::UnicodeWidthStr;
 
-struct CountingAllocator;
-
-thread_local! {
-    // Const-initialised, so reading them never allocates (the allocator below
-    // reads them on every allocation).
-    static MEASURING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // `try_with` fails only during thread teardown, when nothing is measured.
-        let _ = MEASURING.try_with(|measuring| {
-            if measuring.get() {
-                let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-            }
-        });
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
 /// Run `f` and return its result with the number of heap allocations (and
-/// growing reallocations) it made on this thread.
+/// reallocations) it made on this thread.
 fn count_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    ALLOCATIONS.with(|count| count.set(0));
-    MEASURING.with(|measuring| measuring.set(true));
-    let result = f();
-    MEASURING.with(|measuring| measuring.set(false));
-    (result, ALLOCATIONS.with(Cell::get))
+    let (result, cost) = counting_alloc::measure(f);
+    (result, cost.allocs)
 }
 
 /// Every grapheme must own exactly the cells its display width covers: a

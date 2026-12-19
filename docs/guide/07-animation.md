@@ -9,8 +9,9 @@ SLT has two layers of animation:
    `Stagger` are standalone structs you own. Use them for custom easing,
    physics, multi-stop timelines, or looping.
 
-Both compute an `f64` from frame ticks. You pass the computed value to style or
-layout methods yourself.
+Both compute an `f64` that you pass to style or layout methods yourself. The
+animation structs measure their duration either in frames or in time; see
+[Frames or time](#frames-or-time).
 
 ## Quick transitions (CSS-transition-like)
 
@@ -67,26 +68,70 @@ let opacity = fade.value(ui.tick());
 ui.text("Hello").fg(Color::Rgb(255, 255, (255.0 * opacity) as u8));
 ```
 
-## Tick-based model
+## Frames or time
 
-Animations run on frame ticks, not wall-clock time.
+Every animation struct runs on one of two timelines, chosen when you build it:
 
-- `ui.tick()` returns a `u64` frame counter that increments every render frame.
+| | Frame count | Time |
+|---|---|---|
+| Clock | `ui.tick()`: a `u64` that grows by one per rendered frame | `ui.time()`: a `Duration` since the first frame, on the frame clock |
+| Build | `Tween::new(from, to, ticks)`, `Keyframes::new(ticks)`, `Sequence::then(.., ticks, ..)`, `Stagger::new(.., ticks).delay(ticks)` | `Tween::over(from, to, duration)`, `Keyframes::over(duration)`, `Sequence::then_over(.., duration, ..)`, `Stagger::over(.., duration).delay_for(duration)` |
+| Start / sample | `reset(ui.tick())`, `value(ui.tick())` | `reset_at(ui.time())`, `value_at(ui.time())` |
+| `Spring` | `.tick()`: one step per call | `.tick_at(ui.time())`: one step per 16 ms |
+| Length | Follows the frame rate | The same at any frame rate |
+
+A frame-count animation lasts a number of rendered frames. At the default
+16 ms `tick_rate` 30 ticks is about half a second; with
+`RunConfig::tick_rate(Duration::from_millis(100))` the same 30 ticks take three
+seconds, and a slow frame (a large document, a slow terminal) stretches it.
+A `Duration` animation is measured on the frame clock, the clock behind
+`ui.schedule`, `ui.every`, `ui.debounce` and `ui.elapsed`: 500 ms is 500 ms at
+any tick rate, and a late frame shows the value for the time it actually
+draws at.
+
+<!-- slt-check: {"name": "an_frames_or_time", "features": [], "context": "ui", "setup": "use std::time::Duration;"} -->
+```rust
+// Built once, outside the frame closure in a real app.
+let mut slide = Tween::over(0.0, 20.0, Duration::from_millis(250));
+slide.reset_at(ui.time());
+
+// Each frame:
+let x = slide.value_at(ui.time()) as u32;
+ui.text("sliding").ml(x);
+```
+
+Use one timeline per animation: sampling a `Duration` animation with
+`value(tick)` (or a tick-count one with `value_at`) panics in debug builds.
+`ui.time()` is read once at the start of the frame, so every animation in a
+frame sees the same time, and under `TestBackend::advance_time` it moves only
+when the test advances the clock.
+
+The other timed helpers come in the same two forms:
+
+| Frame count | Time |
+|---|---|
+| `ui.notify(msg, level)`: 180 frames | `ui.notify_for(msg, level, duration)` |
+| `ui.key_chord_timeout(seq, ticks)` (`ui.key_chord` uses 60 ticks) | `ui.key_chord_within(seq, duration)` |
+| `ui.animate_bool` / `ui.animate_value(id, target, ticks)` | Not yet; use `Tween::over` |
+| `ToastState::push(.., tick, ticks)` and `info` / `success` / `warning` / `error` (30 / 30 / 50 / 80 ticks) | Not yet; use `ui.notify_for` |
+
+How rendering keeps up:
+
 - `RunConfig::default().tick_rate(Duration::from_millis(16))` controls the polling interval (default 16ms / ~60fps).
-- All animation types use `reset(tick)` to set a start time and `value(tick)` to sample.
 - Lower `tick_rate` = smoother animations but more CPU usage.
 - With `RunConfig::idle_redraw(false)` an idle loop renders nothing, and
   `ui.tick()` advances only on rendered frames. A running `Tween`, `Spring`,
   `Keyframes`, `Sequence` or `Stagger` that is sampled during a frame asks for
   the next tick by itself, so it plays at the same speed; once it finishes
-  the loop goes quiet. An animation you drive from `ui.tick()` yourself must
-  call `ui.request_frame()` while it runs.
+  the loop goes quiet. An animation you drive from `ui.tick()` or `ui.time()`
+  yourself must call `ui.request_frame()` while it runs.
 
 ## Animation types
 
 ### Tween
 
-Linear interpolation from A to B over a fixed number of ticks.
+Linear interpolation from A to B over a fixed number of ticks, or over a
+`Duration` with `Tween::over`.
 
 <!-- slt-check: {"name": "an_tween", "features": ["crossterm"], "context": "module"} -->
 ```rust
@@ -107,12 +152,36 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+The same with a duration in time, so the slide takes a second at any tick
+rate:
+
+<!-- slt-check: {"name": "an_tween_over", "features": ["crossterm"], "context": "module"} -->
+```rust
+use std::time::Duration;
+
+use slt::anim::ease_out_quad;
+use slt::{Color, Context, Tween};
+
+fn main() -> std::io::Result<()> {
+    let mut tween = Tween::over(0.0, 100.0, Duration::from_secs(1)).easing(ease_out_quad);
+
+    slt::run(|ui: &mut Context| {
+        if ui.tick() == 0 {
+            tween.reset_at(ui.time());
+        }
+        let x = tween.value_at(ui.time()) as u32;
+        ui.text("sliding").ml(x).fg(Color::Cyan);
+    })
+}
+```
+
 Key methods:
 - `Tween::new(from, to, duration_ticks)` — constructor, linear easing by default
+- `Tween::over(from, to, duration)` — constructor with a `Duration`
 - `.easing(fn)` — set easing function (builder)
 - `.on_complete(fn)` — callback when done (builder)
-- `.reset(tick)` — start/restart the tween
-- `.value(tick) -> f64` — sample current value
+- `.reset(tick)` / `.reset_at(time)` — start/restart the tween
+- `.value(tick) -> f64` / `.value_at(time) -> f64` — sample current value
 - `.is_done() -> bool` — completion check
 
 ### Spring
@@ -146,10 +215,15 @@ Key methods:
 - `.on_settle(fn)` — callback when settled (builder)
 - `.set_target(value)` — change the goal position (interactive use)
 - `.tick()` — advance simulation by one frame (call once per frame)
+- `.tick_at(ui.time())` — advance the simulation by frame-clock time instead,
+  one step per 16 ms since the last call (call once per frame, instead of
+  `.tick()`). The spring then moves the same at any tick rate. The first call,
+  and the first after `.set_target()` moves a spring at rest, runs one step; a
+  gap of more than 16 s puts the spring at rest on its target.
 - `.value() -> f64` — current position
 - `.is_settled() -> bool` — true when velocity and distance are both < 0.01
 
-Spring does not use `reset(tick)`. Call `.tick()` every frame and `.set_target()` to change direction.
+Spring does not use `reset(tick)`. Call `.tick()` (or `.tick_at(ui.time())`) every frame and `.set_target()` to change direction.
 
 > **Damping note**: This `damping` is *not* the standard ODE damping ratio ζ — it is a velocity multiplier applied each tick (`velocity *= damping` after the spring force). A value of `1.0` would conserve energy (eternal oscillation); `> 1.0` would amplify it. The recommended `0.80..=0.95` range covers fast-settle to slow-bouncy UI feel.
 
@@ -176,14 +250,14 @@ ui.text(format!("brightness {brightness:.0}"));
 ```
 
 Key methods:
-- `Keyframes::new(duration_ticks)` — constructor
+- `Keyframes::new(duration_ticks)` / `Keyframes::over(duration)` — constructor
 - `.stop(position, value)` — add a stop at normalized position `[0.0, 1.0]`. Stops are kept sorted by `position` after every call, so the order in which you append them does not matter — a `.stop(0.7, 100.0)` after `.stop(1.0, 40.0)` lands in the right slot. Code that relied on insertion order to identify segments will see the sorted-by-time order instead.
 - `.easing(fn)` — default easing for all segments
 - `.segment_easing(index, fn)` — override easing for segment `index` (0 = first-to-second stop). Out-of-range indices are silently ignored in release builds (preserving the panic-free guarantee for runtime code) and trigger a `debug_assert!` panic in debug builds (v0.19.1) so builder-order mistakes — calling `segment_easing(2, ...)` before three stops have been added — surface during development.
 - `.loop_mode(mode)` — set loop behavior
 - `.on_complete(fn)` — callback when done
-- `.reset(tick)` — start/restart
-- `.value(tick) -> f64` — sample current value
+- `.reset(tick)` / `.reset_at(time)` — start/restart
+- `.value(tick) -> f64` / `.value_at(time) -> f64` — sample current value
 - `.is_done() -> bool` — completion check (always false for looping modes)
 
 ### Sequence
@@ -208,10 +282,11 @@ ui.text("->").ml(x as u32);
 Key methods:
 - `Sequence::new()` — constructor
 - `.then(from, to, duration_ticks, easing)` — append a segment
+- `.then_over(from, to, duration, easing)` — append a segment lasting a `Duration` (one sequence uses `then` or `then_over`, not both)
 - `.loop_mode(mode)` — set loop behavior
 - `.on_complete(fn)` — callback when done
-- `.reset(tick)` — start/restart
-- `.value(tick) -> f64` — sample current value
+- `.reset(tick)` / `.reset_at(time)` — start/restart
+- `.value(tick) -> f64` / `.value_at(time) -> f64` — sample current value
 - `.is_done() -> bool` — completion check
 
 ### Stagger
@@ -239,16 +314,16 @@ for (i, label) in items.iter().enumerate() {
 ```
 
 Key methods:
-- `Stagger::new(from, to, duration_ticks)` — constructor
+- `Stagger::new(from, to, duration_ticks)` / `Stagger::over(from, to, duration)` — constructor
 - `.easing(fn)` — easing for each item's tween
-- `.delay(ticks)` — ticks between consecutive item starts
+- `.delay(ticks)` / `.delay_for(duration)` — gap between consecutive item starts
 - `.items(count)` — set item count (inferred from usage if not set)
 - `.loop_mode(mode)` — set loop behavior
 - `.on_complete(fn)` — callback when done
-- `.reset(tick)` — start/restart
-- `.value(tick, item_index) -> f64` — sample value for a specific item
+- `.reset(tick)` / `.reset_at(time)` — start/restart
+- `.value(tick, item_index) -> f64` / `.value_at(time, item_index) -> f64` — sample value for a specific item
 - `.is_done() -> bool` — true if the most recently sampled item finished
-- `.is_all_done(tick, item_count) -> bool` — true once **every** item has finished, computed from pure tick arithmetic (v0.19.1). Use this when you need a single completion signal that does not depend on which item happened to be sampled last. With `LoopMode::Repeat` / `PingPong` it only reports `true` for the first cycle (loops re-enter after completion).
+- `.is_all_done(tick, item_count) -> bool` (`.is_all_done_at(time, item_count)` for a `Duration` stagger) — true once **every** item has finished, computed from pure tick arithmetic (v0.19.1). Use this when you need a single completion signal that does not depend on which item happened to be sampled last. With `LoopMode::Repeat` / `PingPong` it only reports `true` for the first cycle (loops re-enter after completion).
 
 ## Easing functions
 
@@ -404,10 +479,10 @@ ui.text("->").ml(pos);
 
 | | |
 |---|---|
-| Constructor | `Tween::new(from, to, duration_ticks)` |
+| Constructor | `Tween::new(from, to, duration_ticks)`, `Tween::over(from, to, duration)` |
 | Builder | `.easing(fn)`, `.on_complete(fn)` |
-| Control | `.reset(tick)` |
-| Sample | `.value(tick) -> f64` |
+| Control | `.reset(tick)`, `.reset_at(time)` |
+| Sample | `.value(tick) -> f64`, `.value_at(time) -> f64` |
 | Done | `.is_done() -> bool` |
 
 ### Spring
@@ -416,7 +491,7 @@ ui.text("->").ml(pos);
 |---|---|
 | Constructor | `Spring::new(initial, stiffness, damping)` |
 | Builder | `.on_settle(fn)` |
-| Control | `.set_target(value)`, `.tick()` |
+| Control | `.set_target(value)`, `.tick()`, `.tick_at(time)` |
 | Sample | `.value() -> f64` |
 | Done | `.is_settled() -> bool` |
 
@@ -424,10 +499,10 @@ ui.text("->").ml(pos);
 
 | | |
 |---|---|
-| Constructor | `Keyframes::new(duration_ticks)` |
+| Constructor | `Keyframes::new(duration_ticks)`, `Keyframes::over(duration)` |
 | Builder | `.stop(pos, val)`, `.easing(fn)`, `.segment_easing(idx, fn)`, `.loop_mode(mode)`, `.on_complete(fn)` |
-| Control | `.reset(tick)` |
-| Sample | `.value(tick) -> f64` |
+| Control | `.reset(tick)`, `.reset_at(time)` |
+| Sample | `.value(tick) -> f64`, `.value_at(time) -> f64` |
 | Done | `.is_done() -> bool` |
 
 ### Sequence
@@ -435,20 +510,20 @@ ui.text("->").ml(pos);
 | | |
 |---|---|
 | Constructor | `Sequence::new()` |
-| Builder | `.then(from, to, ticks, easing)`, `.loop_mode(mode)`, `.on_complete(fn)` |
-| Control | `.reset(tick)` |
-| Sample | `.value(tick) -> f64` |
+| Builder | `.then(from, to, ticks, easing)` or `.then_over(from, to, duration, easing)`, `.loop_mode(mode)`, `.on_complete(fn)` |
+| Control | `.reset(tick)`, `.reset_at(time)` |
+| Sample | `.value(tick) -> f64`, `.value_at(time) -> f64` |
 | Done | `.is_done() -> bool` |
 
 ### Stagger
 
 | | |
 |---|---|
-| Constructor | `Stagger::new(from, to, duration_ticks)` |
-| Builder | `.easing(fn)`, `.delay(ticks)`, `.items(count)`, `.loop_mode(mode)`, `.on_complete(fn)` |
-| Control | `.reset(tick)` |
-| Sample | `.value(tick, item_index) -> f64` |
-| Done | `.is_done() -> bool` (last-sampled item), `.is_all_done(tick, item_count) -> bool` (every item) |
+| Constructor | `Stagger::new(from, to, duration_ticks)`, `Stagger::over(from, to, duration)` |
+| Builder | `.easing(fn)`, `.delay(ticks)` or `.delay_for(duration)`, `.items(count)`, `.loop_mode(mode)`, `.on_complete(fn)` |
+| Control | `.reset(tick)`, `.reset_at(time)` |
+| Sample | `.value(tick, item_index) -> f64`, `.value_at(time, item_index) -> f64` |
+| Done | `.is_done() -> bool` (last-sampled item), `.is_all_done(tick, item_count) -> bool` / `.is_all_done_at(time, item_count) -> bool` (every item) |
 
 ## Related docs
 

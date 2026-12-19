@@ -157,14 +157,16 @@ impl TerminalSessionGuard {
         let caps = capabilities();
 
         // Issue #448: push the Kitty keyboard protocol only where it will take
-        // effect: confirmed by `CSI ? u`, forced, or (when queries cannot run)
-        // allowed by multiplexer policy. The registry snapshot is updated
-        // before the push so panic / suspend cleanup pops exactly what was
-        // pushed.
+        // effect: confirmed by `CSI ? u`, forced, or (when the probe got no
+        // answer) allowed by multiplexer policy. #513: "got an answer" is
+        // what the kept probe recorded, not whether queries are allowed now:
+        // a probe the native reader kept from the terminal says nothing. The
+        // registry snapshot is updated before the push so panic / suspend
+        // cleanup pops exactly what was pushed.
         if kitty_keyboard_push_decision(
             kitty_requested,
             true,
-            automatic_terminal_queries_allowed(),
+            kitty_keyboard_probe_answered(),
             caps.kitty_keyboard,
             force_env_enabled("SLT_FORCE_KITTY_KEYBOARD"),
         ) {
@@ -478,15 +480,16 @@ pub(super) fn write_panic_cleanup(stdout: &mut impl Write) -> io::Result<()> {
 //
 // On Unix, SIGTSTP stops the process in kernel space with no Rust code on the
 // stack, so neither `Drop` nor the panic hook can restore the terminal. The
-// run loops install a `signal-hook` background thread that, on SIGTSTP, runs
-// the same teardown the session guard would (`disable_raw_mode`, leave alt
-// screen, show cursor, disable paste/focus/mouse/kitty) and then re-raises
-// SIGTSTP to genuinely stop; on SIGCONT it re-enters the session and flags a
-// full redraw. The whole feature is `#[cfg(unix)]` and uses only signal-hook's
-// safe API, preserving `#![forbid(unsafe_code)]`.
+// run loops catch it instead (a `signal-hook` thread turns an external SIGTSTP
+// into a request; a typed Ctrl+Z arrives as a key) and, on the run-loop
+// thread between frames, run the same teardown the session guard would
+// (`disable_raw_mode`, leave alt screen, show cursor, disable
+// paste/focus/mouse/kitty), stop, and re-enter the session with a full redraw
+// once continued (#513). The whole feature is `#[cfg(unix)]` and uses only
+// signal-hook's safe API, preserving `#![forbid(unsafe_code)]`.
 
-/// Set by the SIGCONT handler and consumed once at the top of each run-loop
-/// iteration to force a full clear + repaint after resuming from suspend.
+/// Set on resume and consumed once at the top of each run-loop iteration to
+/// force a full clear + repaint after resuming from suspend.
 #[cfg(unix)]
 pub(crate) static NEEDS_FULL_REDRAW: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -534,8 +537,8 @@ pub(super) fn write_suspend_sequence(
 /// being stopped by SIGTSTP.
 ///
 /// Mirrors [`TerminalSessionGuard::restore`] but writes directly to
-/// `io::stdout()` (the handler runs on a background thread that does not own
-/// the buffered terminal stdout).
+/// `io::stdout()`. Called on the run-loop thread between frames, after the
+/// last frame's buffered bytes were flushed (#513).
 #[cfg(unix)]
 pub(crate) fn suspend_to_shell(snapshot: &SessionSnapshot) {
     let mut out = io::stdout();
@@ -546,8 +549,9 @@ pub(crate) fn suspend_to_shell(snapshot: &SessionSnapshot) {
     let _ = out.flush();
 }
 
-/// Re-enter the TUI session after a SIGCONT (resume via `fg`), matching the
-/// original [`SessionSnapshot`], and flag a full redraw for the next frame.
+/// Re-enter the TUI session once the stopped process is continued (resume
+/// via `fg`), matching the original [`SessionSnapshot`], and flag a full
+/// redraw for the next frame.
 ///
 /// Mirrors [`TerminalSessionGuard::enter`] but writes directly to
 /// `io::stdout()`. Sets [`NEEDS_FULL_REDRAW`] so the next loop iteration clears
@@ -593,19 +597,6 @@ pub(super) fn test_snapshot(
         mode,
         mouse_mode: crate::MouseMode::from(mouse),
         kitty_keyboard: kitty,
-        report_all_keys: false,
-        raw_mode_owned: true,
-    }
-}
-
-/// Construct a fullscreen [`SessionSnapshot`] for crate-level tests that drive
-/// the suspend handler without a live terminal (issue #263).
-#[cfg(all(unix, test))]
-pub(crate) fn test_session_snapshot() -> SessionSnapshot {
-    SessionSnapshot {
-        mode: TerminalSessionMode::Fullscreen,
-        mouse_mode: crate::MouseMode::Off,
-        kitty_keyboard: false,
         report_all_keys: false,
         raw_mode_owned: true,
     }

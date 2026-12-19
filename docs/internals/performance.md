@@ -145,15 +145,17 @@ writes nothing.
 "Idle output" counts bytes from 1 s after start to 0.5 s before the quit
 timer. With the default config every tick runs the closure, layout, render
 and diff and writes a synchronized-output pair (16 bytes) although nothing
-changed: about 3–8% of a core at 16 ms on this host. The default rows match
+changed: about 3–8% of a core at 16 ms on this host. Since 0.27.1 (#513) an
+unchanged frame writes no bytes at all; the CPU cost of the closure, layout
+and diff remains. The default rows match
 the base within run-to-run spread, so the default path did not regress.
 
 With `idle_redraw(false)` the three frames are the startup frame, its
 follow-up and the frame that runs the quit timer. The native loops still
 wake once per `tick_rate` to poll input (resume and resize detection rely on
-it), which is the remaining 0.02–0.09%. The 0.6 B/s at a 1 s tick is the
-follow-up frame's empty synchronized-output pair, which lands inside the
-window. The async loop keeps its 4 ms input-poll slices so a message wake is
+it), which is the remaining 0.02–0.09%. The 0.6 B/s at a 1 s tick was the
+follow-up frame's empty synchronized-output pair, which landed inside the
+window; since 0.27.1 that frame writes nothing. The async loop keeps its 4 ms input-poll slices so a message wake is
 seen within 4 ms; that polling is the remaining ~1% and would need a
 combined input/message wait to remove.
 
@@ -821,14 +823,14 @@ Output bytes per frame (first frame = full paint):
 | Full redraw, 10k list 100×50 | 2,301 | 3,873 |
 | Full redraw, table 200×60 | 5,284 | 9,568 |
 | Full redraw, nested boxes 240×80 | 26,422 | 25,879 |
-| Idle frame | 16 | 25 |
+| Idle frame | 16 (0 since 0.27.1) | 25 |
 | One changed cell | 36 | 32 |
 
 Other comparisons:
 
 - **Output bytes.** Full redraws emit 22-45% fewer bytes except the nested
-  boxes (2% more), and idle frames emit only the 16-byte
-  synchronized-output pair. A one-cell update emits 4 bytes more than
+  boxes (2% more), and idle frames emitted only the 16-byte
+  synchronized-output pair (nothing since 0.27.1). A one-cell update emits 4 bytes more than
   ratatui (36 vs 32).
 - **Dependencies and size.** A default-feature build resolves 26 unique
   normal dependencies against 67 for ratatui 0.30.2 + crossterm. Binary

@@ -413,6 +413,13 @@ editors). The rule holds whether the check runs before or after the widget, so
 typing `q` into a field never also fires a `q` shortcut. Esc, Tab, F-keys and
 Ctrl/Super/Meta chords still reach shortcuts.
 
+A single-line `text_input` leaves Up and Down to the app (while no suggestion
+popup is open) and reports Enter as `Response::submitted`, so a search prompt
+above a result list keeps the list navigable while it has focus. For a one-row
+prompt, build the state with `TextInputState::new().inline(true)` (a borderless
+row; see [Inline text input](../reference/widgets.md#inline-text-input)) rather
+than using a one-row `textarea`, which owns Enter, Up and Down.
+
 `ui.shortcut(code, modifiers)` matches the modifiers exactly (Shift is ignored
 for characters), so `Ctrl+S` and plain `s` are different shortcuts.
 

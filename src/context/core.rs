@@ -176,6 +176,10 @@ pub struct Context {
     /// sees a consistent "now". Deliberately wall-clock, not the frame tick
     /// (`run_frame_kernel` never advances `diagnostics.tick`).
     pub(crate) frame_instant: crate::clock::Instant,
+    /// Issue #508: `frame_instant` measured from the first frame's, returned
+    /// by [`Context::time`] for the `Duration` forms of animations, chords
+    /// and notifications.
+    pub(crate) frame_time: std::time::Duration,
     /// Issue #248: persistent timer table. Moved in from `FrameState` at
     /// frame start and moved back at frame end (where untouched slots are
     /// GC'd), identical to the `named_states` lifetime.

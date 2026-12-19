@@ -585,27 +585,28 @@ fn issue_448_kitty_keyboard_reply_parser() {
 
 #[test]
 fn issue_448_kitty_keyboard_push_decision_matrix() {
-    // (requested, policy, probe_ran, confirmed, forced) -> push
+    // (requested, policy, probe_answered, confirmed, forced) -> push
     let cases = [
         // Not requested: never push.
         ((false, true, true, true, true), false),
         // Policy denies (tmux/screen or disabled): never push.
         ((true, false, true, true, true), false),
         ((true, false, false, false, false), false),
-        // Probe ran and the terminal confirmed.
+        // The probe was answered and the terminal confirmed.
         ((true, true, true, true, false), true),
-        // Probe ran, terminal silent: no push unless forced.
+        // Answered without `CSI ? u` (DA1 only): no push unless forced.
         ((true, true, true, false, false), false),
         ((true, true, true, false, true), true),
-        // No-query path (zellij, Windows, unidentified PTY): policy only.
+        // No answer (zellij, Windows, unidentified PTY, native reader already
+        // owning input, silent terminal): policy only.
         ((true, true, false, false, false), true),
     ];
-    for ((requested, policy, probe_ran, confirmed, forced), expected) in cases {
+    for ((requested, policy, probe_answered, confirmed, forced), expected) in cases {
         assert_eq!(
-            kitty_keyboard_push_decision(requested, policy, probe_ran, confirmed, forced),
+            kitty_keyboard_push_decision(requested, policy, probe_answered, confirmed, forced),
             expected,
             "{:?}",
-            (requested, policy, probe_ran, confirmed, forced)
+            (requested, policy, probe_answered, confirmed, forced)
         );
     }
 }
@@ -775,6 +776,7 @@ fn capability_cache_keeps_only_a_settled_probe() {
     let fallback = cache.resolve(|| CapabilityProbe {
         capabilities: Capabilities::default(),
         settled: false,
+        kitty_keyboard_answered: false,
     });
     assert_eq!(fallback, Capabilities::default());
     assert_eq!(cache.get(), None, "an unsent probe must not stick");
@@ -783,6 +785,7 @@ fn capability_cache_keeps_only_a_settled_probe() {
     let probed = cache.resolve(|| CapabilityProbe {
         capabilities: confirmed,
         settled: true,
+        kitty_keyboard_answered: true,
     });
     assert_eq!(probed, confirmed);
     assert_eq!(cache.get(), Some(confirmed));
@@ -790,4 +793,52 @@ fn capability_cache_keeps_only_a_settled_probe() {
     // Later calls never probe again.
     let cached = cache.resolve(|| unreachable!("the settled result is reused"));
     assert_eq!(cached, confirmed);
+    assert!(cache.kitty_keyboard_answered());
+}
+
+/// #513: the Kitty keyboard push depends on whether the kept probe was
+/// answered, not on whether queries are allowed when the session starts. A
+/// probe that could not reach the terminal (the native reader already owned
+/// input, so no query was sent) settles with defaults and no answer; the push
+/// then follows policy instead of reading the default as "unsupported".
+#[test]
+fn issue_513_unanswered_probe_leaves_the_kitty_push_to_policy() {
+    let cache = CapabilityCache::new();
+    assert!(!cache.kitty_keyboard_answered());
+    // An unsettled probe never sets the flag.
+    let _ = cache.resolve(|| CapabilityProbe {
+        capabilities: Capabilities::default(),
+        settled: false,
+        kitty_keyboard_answered: true,
+    });
+    assert!(!cache.kitty_keyboard_answered());
+
+    let unanswered = cache.resolve(|| CapabilityProbe {
+        capabilities: Capabilities::default(),
+        settled: true,
+        kitty_keyboard_answered: false,
+    });
+    assert!(!cache.kitty_keyboard_answered());
+    assert!(kitty_keyboard_push_decision(
+        true,
+        true,
+        cache.kitty_keyboard_answered(),
+        unanswered.kitty_keyboard,
+        false,
+    ));
+
+    // An answered probe without `CSI ? u` keeps the protocol off.
+    let answered = CapabilityCache::new();
+    let caps = answered.resolve(|| CapabilityProbe {
+        capabilities: Capabilities::default(),
+        settled: true,
+        kitty_keyboard_answered: true,
+    });
+    assert!(!kitty_keyboard_push_decision(
+        true,
+        true,
+        answered.kitty_keyboard_answered(),
+        caps.kitty_keyboard,
+        false,
+    ));
 }

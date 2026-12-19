@@ -7,7 +7,7 @@ description: Migrate Rust TUIs from ratatui (or cursive, Python textual) to Supe
 
 This skill complements `.agents/skills/slt/SKILL.md` (authoring). Use this one to **port** an existing codebase. After migration switch to the `slt` skill for day-to-day work.
 
-**Targets SLT v0.27.0**. Every API name below must be verified against `src/lib.rs` and `src/context/widgets/`. The v0.20 API consistency pass removed several v0.19 names; the historical table below remains relevant.
+**Targets SLT v0.27.1**. Every API name below must be verified against `src/lib.rs` and `src/context/widgets/`. The v0.20 API consistency pass removed several v0.19 names; the historical table below remains relevant.
 
 ## When to use
 
@@ -235,12 +235,12 @@ Constraint translation:
 | `TableState` | `slt::TableState` (`set_rows`, `toggle_sort`, `sort_by`, `set_filter`, `next_page`, `prev_page`) |
 | `TabsState` | `slt::TabsState` (`new(vec!["Files", "Settings"])`, `selected_label`) |
 | `ScrollbarState` / manual offset | `slt::ScrollState` + `ui.scrollable(&mut state).col(...)` or `ui.scrollable_with_gutter(...)` |
-| your own `input: String` | `slt::TextInputState::with_placeholder("…")` (validators via `add_validator`) |
+| your own `input: String` | `slt::TextInputState::with_placeholder("…")` (validators via `add_validator`); add `.inline(true)` (0.27.1) for a borderless one-row prompt such as an fzf-style `> query` line |
 | your own `textarea: Vec<String>` | `slt::TextareaState::default().word_wrap(80)` |
-| your own selection set | `slt::SelectState`, `slt::RadioState`, `slt::MultiSelectState` |
+| your own selection set | `slt::SelectState`, `slt::RadioState`, `slt::MultiSelectState` (`.max_visible(rows)` windows a long list, 0.27.1) |
 | tree view | `slt::TreeState`, `slt::DirectoryTreeState::from_paths(...)` |
 | modal flag | `slt::Context::modal(\|ui\| ...)` or `modal_with(ModalOpts::new(), ...)` |
-| toast queue | `slt::ToastState::default()` + `ui.toast(&mut toasts)`, or `ui.notify(msg, ToastLevel::Info)` for the built-in queue |
+| toast queue | `slt::ToastState::default()` + `ui.toast(&mut toasts)`, or `ui.notify(msg, ToastLevel::Info)` for the built-in queue (`ui.notify_for(msg, level, Duration)` for a fixed time, 0.27.1) |
 | log/history view | `slt::RichLogState::new()` (capped at 10000) or `RichLogState::new_unbounded()` |
 
 ### Threading state (CRITICAL for ratatui apps)
@@ -296,7 +296,9 @@ Reserve explicit `&mut` parameters for **writes** (`&mut MyDocState`).
 | Manual hit test | `if ui.button("X").clicked { ... }` (`Response.clicked` is a public field) |
 | Focus events | `Response.gained_focus` / `Response.lost_focus` (v0.20) |
 | `paste` event | `if let Some(s) = ui.paste() { ... }` |
-| Sequence detection | `if ui.key_chord("gg") { ... }` |
+| Sequence detection | `if ui.key_chord("gg") { ... }`; `ui.key_chord_within("gg", Duration::from_millis(500))` for a timeout in time (0.27.1) |
+| `KeyEventKind::Release` match | `ui.key_release('c')` / `ui.key_code_release(KeyCode::Enter)` (Kitty keyboard protocol only) |
+| `last_tick.elapsed()` / `Instant` animation math | `ui.time()` (frame-clock `Duration`, 0.27.1) with `Tween::over(from, to, d)` + `value_at(ui.time())`; tick counts (`Tween::new(.., ticks)`) follow `tick_rate` |
 
 **Modal-aware**: `ui.key()`, `ui.key_code()`, `ui.key_mod()` are filtered when a modal is open, and skip the keys a focused text field edits with. For global shortcuts that bypass both, use `ui.raw_key()` / `ui.raw_key_code()` / `ui.raw_key_mod()`.
 
@@ -394,14 +396,14 @@ textual is class-based with reactive state and CSS. SLT is functional with plain
 | `Container(...)` | `ui.bordered(...).col(...)` or `ui.container().col(...)` |
 | `compose()` yielding child widgets | the closure body — order is layout order |
 | Async event handlers | `slt::run_async` (`async` feature) returns an owned `AsyncRunHandle`; use `.sender()` and `.join()` / `.cancel_and_join()` |
-| CSS animations | `slt::Tween` / `slt::Spring` / `slt::Keyframes` / `ui.animate_value("id", target, ticks)` |
+| CSS animations | `slt::Tween` / `slt::Spring` / `slt::Keyframes` / `ui.animate_value("id", target, ticks)`; `Tween::over(from, to, Duration)` + `value_at(ui.time())` for a CSS-style duration in time |
 
 ## Common migration pitfalls
 
 - **"I have a struct that implements `Widget` trait."** — drop ratatui's. Either rewrite as `fn render_my_widget(ui: &mut Context, data: &MyData)`, or implement `slt::Widget` (different shape — see Custom widgets section).
 - **"My App has a `draw(&mut self, frame: &mut Frame)` method."** — convert to `fn render(ui: &mut Context, app: &mut App)` and call from `slt::run(\|ui\| render(ui, &mut app))`.
 - **"ratatui `ListState` lives across frames."** — same in SLT. `let mut list = ListState::new(items);` outside the closure; pass `&mut list` to `ui.list(&mut list)` each frame. Read the selection with `list.selected_item()` (`Option<&str>`) or `list.selected_index()` (`Option<usize>`, the data index into `items` to pass to `remove_item` / `item`); the `selected` field is deprecated since 0.26 because it holds the filtered-view position, not the data index.
-- **"I want raw crossterm events."** — prefer `ui.key()` / `ui.key_code()` / `ui.key_mod()` / `ui.mouse_down()` / `ui.scroll_up()`. Raw `ui.events()` is for advanced cases (key release, paste handling, custom modifier matching). For modal-aware globals use `ui.raw_key_code()` / `ui.raw_key_mod()`.
+- **"I want raw crossterm events."** — prefer `ui.key()` / `ui.key_code()` / `ui.key_mod()` / `ui.mouse_down()` / `ui.scroll_up()`. Raw `ui.events()` is for advanced cases (custom modifier matching, event kinds without a helper); key releases have `ui.key_release(c)` / `ui.key_code_release(code)` and paste has `ui.paste()`. For modal-aware globals use `ui.raw_key_code()` / `ui.raw_key_mod()`.
 - **"I have heavy custom layout math (`.split()` arithmetic on `Rect`)."** — try `ui.row` / `ui.col` + `.fill / .h / .w / .h_pct / .w_pct / .align / .justify` first. Flexbox handles 95% of cases. Drop to `ui.container().draw(\|buf, rect\| { ... })` only when flexbox can't express it. The `draw` closure must be `'static` (deferred execution).
 - **"`Constraint::Percentage(50)` is everywhere."** — `.w_pct(50)` (row child) or `.h_pct(50)` (col child). Both take `u8`.
 - **"I use `Layout::default().margin(1).split(area)`."** — `.p(1)` on the parent container.
@@ -414,6 +416,8 @@ textual is class-based with reactive state and CSS. SLT is functional with plain
 - **"My ratatui Gauge has no label."** — use `ui.gauge(0.75)` (no label) or `ui.progress(0.75)` (a `ProgressBar` builder that derefs to `Response`; chain `.color(c)`).
 - **"Hover does nothing."** — the default mouse mode reports clicks, wheel and drags only: `slt::run_with(RunConfig::default().mouse_mode(MouseMode::Hover), ...)`. If clicks do nothing either, look for `.mouse(false)` / `MouseMode::Off`.
 - **"Typing `q` in a search box quits."** — the shortcut uses `raw_key` / `raw_events()`, which ignore text focus. Use `ui.key('q')` or `ui.shortcut(..)`; they skip keys a focused input edits with.
+- **"Up / Down / Enter stop working while my search box has focus."** — the box is a one-row `textarea`, which owns Enter, Up and Down. Port single-line inputs (`tui-input`, a hand-rolled `String`) to `text_input`; it leaves Up / Down to the app and reports Enter as `response.submitted`. `TextInputState::new().inline(true)` draws it as one borderless row.
+- **"My animation runs slower after I raised `tick_rate`."** — `Tween::new(.., 30)`, `Keyframes::new(..)`, `ui.notify` and `ui.key_chord_timeout` count rendered frames. Build with a `Duration` instead (`Tween::over`, `Keyframes::over`, `Sequence::then_over`, `Stagger::over(..).delay_for(..)`, `Spring::tick_at(ui.time())`, `ui.notify_for`, `ui.key_chord_within`); see `docs/guide/07-animation.md#frames-or-time`.
 
 ## Migration workflow
 

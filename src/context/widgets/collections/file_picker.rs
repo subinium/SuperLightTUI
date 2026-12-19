@@ -3,11 +3,39 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl Context {
     /// Render a file system browser with directory navigation.
+    ///
+    /// When focused, Up/Down (`k`/`j`) move the selection, Enter opens a
+    /// directory or picks a file (reported as `changed`), Backspace goes to
+    /// the parent directory, `h` toggles hidden files and Esc clears the
+    /// picked file.
+    ///
+    /// The directory is read on the frame thread unless the state has
+    /// [`background_scan(true)`](crate::widgets::FilePickerState::background_scan):
+    /// then a worker thread reads it, the widget shows `(loading)` until the
+    /// listing arrives and asks the run loop for frames meanwhile.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use slt::widgets::FilePickerState;
+    ///
+    /// let mut picker = FilePickerState::new(".").background_scan(true);
+    /// slt::run(|ui: &mut slt::Context| {
+    ///     if ui.file_picker(&mut picker).changed {
+    ///         // picker.selected_file() holds the chosen path
+    ///     }
+    /// })?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn file_picker(&mut self, state: &mut FilePickerState) -> Response {
+        let mut scanning = false;
         if state.dirty && state.last_error().is_none() {
-            let _ = state.try_refresh();
+            scanning = state.update_listing();
         }
         if !state.entries.is_empty() {
             state.selected = state.selected.min(state.entries.len().saturating_sub(1));
@@ -71,7 +99,12 @@ impl Context {
         }
 
         if state.dirty && state.last_error().is_none() {
-            let _ = state.try_refresh();
+            scanning = state.update_listing();
+        }
+        if scanning {
+            // Issue #512: poll the worker on the next tick until the listing
+            // arrives, also when the loop skips idle frames.
+            self.request_frame();
         }
 
         let widget_height = self.available_content_size().1 as usize;

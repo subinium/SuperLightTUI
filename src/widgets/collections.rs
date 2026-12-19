@@ -704,6 +704,27 @@ pub enum FilePickerScanStatus {
 /// State for a file picker widget.
 ///
 /// Tracks the current directory listing, filtering options, and selected file.
+///
+/// # Background scanning
+///
+/// By default [`Context::file_picker`](crate::Context::file_picker) reads a
+/// directory on the frame thread, so a slow mount or a directory with tens of
+/// thousands of entries holds up the frame. With
+/// [`background_scan(true)`](Self::background_scan) the widget reads it on a
+/// worker thread instead: the frame that needs a listing starts the scan and
+/// returns, and a later frame picks the result up. Until then the widget
+/// shows the previous listing of the same directory marked
+/// [`Stale`](FilePickerScanStatus::Stale), or, after moving to another
+/// directory, an empty list marked [`Pending`](FilePickerScanStatus::Pending).
+///
+/// A clone made while a scan runs shares it: each copy applies the result on
+/// its own next frame. Moving to another directory, changing the filters,
+/// [`retry`](Self::retry) or a synchronous
+/// [`try_refresh`](Self::try_refresh) drops the copy's interest in the
+/// running scan; the worker stops at the next entry once no copy wants its
+/// result, and a result that arrives for a directory or filter the state has
+/// left is discarded. Where threads are unavailable (`wasm32-unknown-unknown`,
+/// or when a thread cannot be spawned) the scan runs synchronously as before.
 #[derive(Debug, Clone)]
 pub struct FilePickerState {
     /// Current directory being browsed.
@@ -723,6 +744,84 @@ pub struct FilePickerState {
     scan_status: FilePickerScanStatus,
     scan_errors: Vec<FilePickerScanError>,
     viewport_offset: usize,
+    /// Issue #512: scan directories on a worker thread.
+    background_scan: bool,
+    /// Issue #512: bumped whenever the listing is invalidated; a background
+    /// scan started for an older generation is never applied.
+    scan_generation: u64,
+    /// Issue #512: the background scan this state is waiting for.
+    scan_job: Option<FilePickerScanJob>,
+    /// Directory the current `entries` were read from, so a background scan
+    /// of another directory starts from an empty list instead of showing
+    /// the old directory's entries under the new path.
+    listed_dir: Option<PathBuf>,
+    /// Test-only: runs on the worker thread before it reads the directory,
+    /// to stand in for a slow directory source.
+    #[cfg(test)]
+    scan_hook: Option<FilePickerScanHook>,
+}
+
+/// Result of one directory scan: the sorted entries plus per-entry failures,
+/// or the failure to open the directory itself.
+type FilePickerScanOutcome =
+    Result<(Vec<FileEntry>, Vec<FilePickerScanError>), FilePickerScanError>;
+
+/// Slot a background scan stores its result in. The worker holds only a weak
+/// reference: once every state that wanted the result has dropped its
+/// [`FilePickerScanJob`], the worker sees it and stops early.
+#[derive(Debug, Default)]
+struct FilePickerScanSlot {
+    outcome: std::sync::Mutex<Option<FilePickerScanOutcome>>,
+}
+
+/// One background scan a [`FilePickerState`] (and its clones) waits for.
+#[derive(Debug, Clone)]
+struct FilePickerScanJob {
+    slot: std::sync::Arc<FilePickerScanSlot>,
+    dir: PathBuf,
+    show_hidden: bool,
+    extensions: Vec<String>,
+    generation: u64,
+    #[cfg(test)]
+    hook: Option<FilePickerScanHook>,
+}
+
+impl FilePickerScanJob {
+    /// Whether this scan still describes what `state` wants listed.
+    fn is_current(&self, state: &FilePickerState) -> bool {
+        self.generation == state.scan_generation
+            && self.show_hidden == state.show_hidden
+            && self.dir == state.current_dir
+            && self.extensions == state.extensions
+    }
+
+    /// The finished result, if the worker has stored it. The last handle
+    /// takes it; a handle shared with a clone copies it so the clone can
+    /// apply it too.
+    fn poll(&self) -> Option<FilePickerScanOutcome> {
+        let mut outcome = self
+            .slot
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if std::sync::Arc::strong_count(&self.slot) == 1 {
+            outcome.take()
+        } else {
+            outcome.clone()
+        }
+    }
+}
+
+/// Test-only hook run by the scan worker before it reads the directory.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FilePickerScanHook(std::sync::Arc<dyn Fn(&std::path::Path) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for FilePickerScanHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FilePickerScanHook(<fn>)")
+    }
 }
 
 /// A directory entry shown by [`FilePickerState`].
@@ -753,6 +852,12 @@ impl FilePickerState {
             scan_status: FilePickerScanStatus::Pending,
             scan_errors: Vec::new(),
             viewport_offset: 0,
+            background_scan: false,
+            scan_generation: 0,
+            scan_job: None,
+            listed_dir: None,
+            #[cfg(test)]
+            scan_hook: None,
         }
     }
 
@@ -776,6 +881,52 @@ impl FilePickerState {
         self
     }
 
+    /// Builder: read directories on a worker thread (`true`) instead of on
+    /// the frame thread (default `false`).
+    ///
+    /// With it on, [`Context::file_picker`](crate::Context::file_picker)
+    /// never blocks a frame on `read_dir` or per-file metadata: it starts the
+    /// scan, shows `(loading)` (or the previous listing of the same directory
+    /// marked stale) and applies the result on a later frame, asking the run
+    /// loop for frames until it arrives. See
+    /// [Background scanning](Self#background-scanning) for clones,
+    /// cancellation and the fallback without threads.
+    /// [`refresh`](Self::refresh) and [`try_refresh`](Self::try_refresh)
+    /// still scan synchronously.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use slt::widgets::FilePickerState;
+    ///
+    /// // A network mount: keep the UI responsive while it is read.
+    /// let mut picker = FilePickerState::new("/mnt/archive").background_scan(true);
+    /// slt::run(|ui: &mut slt::Context| {
+    ///     if ui.file_picker(&mut picker).changed {
+    ///         // picker.selected_file() holds the chosen path
+    ///     }
+    /// })?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn background_scan(mut self, on: bool) -> Self {
+        self.background_scan = on;
+        if !on {
+            self.scan_job = None;
+        }
+        self
+    }
+
+    /// Test-only: run `hook` on the scan worker before it reads a directory.
+    #[cfg(test)]
+    pub(crate) fn with_scan_hook(
+        mut self,
+        hook: impl Fn(&std::path::Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.scan_hook = Some(FilePickerScanHook(std::sync::Arc::new(hook)));
+        self
+    }
+
     /// Return the freshness of the current directory listing.
     pub fn scan_status(&self) -> FilePickerScanStatus {
         self.scan_status
@@ -795,6 +946,9 @@ impl FilePickerState {
     }
 
     /// Request another scan after a transient failure.
+    ///
+    /// With [`background_scan`](Self::background_scan) on, a scan already
+    /// running is superseded: the next frame starts a fresh one.
     pub fn retry(&mut self) {
         self.scan_errors.clear();
         self.scan_status = if self.entries.is_empty() {
@@ -803,11 +957,19 @@ impl FilePickerState {
             FilePickerScanStatus::Stale
         };
         self.dirty = true;
+        self.cancel_background_scan();
     }
 
     pub(crate) fn invalidate_scan(&mut self) {
         self.retry();
         self.viewport_offset = 0;
+    }
+
+    /// Drop this state's interest in a running background scan; its result
+    /// will not be applied.
+    fn cancel_background_scan(&mut self) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.scan_job = None;
     }
 
     pub(crate) fn viewport_offset(&self) -> usize {
@@ -869,6 +1031,10 @@ impl FilePickerState {
     /// file-type failures skip only the affected entry. Metadata failures keep
     /// the file with [`FileEntry::size`] set to `None`. Any partial failure is
     /// returned and remains inspectable through [`scan_errors`](Self::scan_errors).
+    ///
+    /// The scan always runs synchronously, also with
+    /// [`background_scan`](Self::background_scan) on; a background scan
+    /// still running is superseded and its result discarded.
     pub fn try_refresh(&mut self) -> Result<(), FilePickerScanError> {
         self.try_refresh_impl(|_| {})
     }
@@ -883,115 +1049,99 @@ impl FilePickerState {
 
     fn try_refresh_impl(
         &mut self,
-        mut before_metadata: impl FnMut(&std::path::Path),
+        before_metadata: impl FnMut(&std::path::Path),
     ) -> Result<(), FilePickerScanError> {
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
+        if self.scan_job.is_some() {
+            self.cancel_background_scan();
+        }
+        let outcome = scan_directory(
+            &self.current_dir,
+            self.show_hidden,
+            &self.extensions,
+            before_metadata,
+            || false,
+        );
+        let dir = self.current_dir.clone();
+        self.apply_scan(outcome, dir)
+    }
 
-        let read_dir = match fs::read_dir(&self.current_dir) {
-            Ok(read_dir) => read_dir,
-            Err(error) => {
-                let error = FilePickerScanError {
-                    operation: FilePickerScanOperation::ReadDirectory,
-                    path: self.current_dir.clone(),
-                    kind: error.kind(),
-                    message: error.to_string(),
+    /// Bring the listing up to date for the widget: a synchronous refresh,
+    /// or with [`background_scan`](Self::background_scan) on, start or poll
+    /// a worker scan. Returns `true` while a background scan is running, so
+    /// the widget asks the run loop for another frame.
+    pub(crate) fn update_listing(&mut self) -> bool {
+        if !self.background_scan {
+            let _ = self.try_refresh();
+            return false;
+        }
+        if let Some(job) = &self.scan_job {
+            if job.is_current(self) {
+                let Some(outcome) = job.poll() else {
+                    return true;
                 };
+                let dir = job.dir.clone();
+                self.scan_job = None;
+                let _ = self.apply_scan(outcome, dir);
+                return false;
+            }
+            // Started for a directory or filter the state has left (for
+            // example `current_dir` was assigned directly): never applied.
+            self.scan_job = None;
+        }
+        self.start_background_scan()
+    }
+
+    /// Start a worker scan of the current directory. Falls back to a
+    /// synchronous scan where no thread can be spawned; returns `true` when
+    /// a worker is running.
+    fn start_background_scan(&mut self) -> bool {
+        let job = FilePickerScanJob {
+            slot: std::sync::Arc::default(),
+            dir: self.current_dir.clone(),
+            show_hidden: self.show_hidden,
+            extensions: self.extensions.clone(),
+            generation: self.scan_generation,
+            #[cfg(test)]
+            hook: self.scan_hook.clone(),
+        };
+        if !spawn_scan_worker(&job) {
+            // No threads: exactly the synchronous behaviour.
+            let _ = self.try_refresh();
+            return false;
+        }
+        if self.listed_dir.as_ref() != Some(&self.current_dir) {
+            // Another directory: its old entries must not appear under the
+            // new path while the scan runs.
+            self.entries.clear();
+            self.selected = 0;
+            self.viewport_offset = 0;
+        }
+        self.scan_status = if self.entries.is_empty() {
+            FilePickerScanStatus::Pending
+        } else {
+            FilePickerScanStatus::Stale
+        };
+        self.scan_job = Some(job);
+        true
+    }
+
+    /// Install a finished scan of `dir`.
+    fn apply_scan(
+        &mut self,
+        outcome: FilePickerScanOutcome,
+        dir: PathBuf,
+    ) -> Result<(), FilePickerScanError> {
+        let (entries, errors) = match outcome {
+            Ok(listing) => listing,
+            Err(error) => {
                 self.scan_errors = vec![error.clone()];
                 self.scan_status = FilePickerScanStatus::Error;
                 self.dirty = true;
                 return Err(error);
             }
         };
-
-        for result in read_dir {
-            let dir_entry = match result {
-                Ok(entry) => entry,
-                Err(error) => {
-                    errors.push(FilePickerScanError {
-                        operation: FilePickerScanOperation::ReadEntry,
-                        path: self.current_dir.clone(),
-                        kind: error.kind(),
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
-            };
-            let name = dir_entry.file_name().to_string_lossy().to_string();
-            if !self.show_hidden && name.starts_with('.') {
-                continue;
-            }
-
-            let file_type = match dir_entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) => {
-                    errors.push(FilePickerScanError {
-                        operation: FilePickerScanOperation::ReadFileType,
-                        path: dir_entry.path(),
-                        kind: error.kind(),
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-
-            let path = dir_entry.path();
-            let is_dir = file_type.is_dir();
-
-            if !is_dir && !self.extensions.is_empty() {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase());
-                let Some(ext) = ext else {
-                    continue;
-                };
-                if !self.extensions.iter().any(|allowed| allowed == &ext) {
-                    continue;
-                }
-            }
-
-            let size = if is_dir {
-                None
-            } else {
-                before_metadata(&path);
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) => Some(metadata.len()),
-                    Err(error) => {
-                        errors.push(FilePickerScanError {
-                            operation: FilePickerScanOperation::ReadMetadata,
-                            path: path.clone(),
-                            kind: error.kind(),
-                            message: error.to_string(),
-                        });
-                        None
-                    }
-                }
-            };
-
-            let sort_key = name.to_lowercase();
-            entries.push(FileEntry {
-                name,
-                path,
-                is_dir,
-                size,
-                sort_key,
-            });
-        }
-
-        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a
-                .sort_key
-                .cmp(&b.sort_key)
-                .then_with(|| a.name.cmp(&b.name)),
-        });
-
         self.entries = entries;
+        self.listed_dir = Some(dir);
         if self.entries.is_empty() {
             self.selected = 0;
         } else {
@@ -1011,6 +1161,167 @@ impl FilePickerState {
             Ok(())
         }
     }
+}
+
+/// Spawn the worker for `job`. Returns `false` when no thread could be
+/// started, so the caller scans synchronously.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn spawn_scan_worker(job: &FilePickerScanJob) -> bool {
+    let slot = std::sync::Arc::downgrade(&job.slot);
+    let dir = job.dir.clone();
+    let show_hidden = job.show_hidden;
+    let extensions = job.extensions.clone();
+    #[cfg(test)]
+    let hook = job.hook.clone();
+    std::thread::Builder::new()
+        .name("slt-file-picker-scan".into())
+        .spawn(move || {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                (hook.0)(&dir);
+            }
+            // Every state that wanted the result has dropped its job.
+            let cancelled = || slot.strong_count() == 0;
+            let outcome = scan_directory(&dir, show_hidden, &extensions, |_| {}, cancelled);
+            // A cancelled scan stops early; its partial listing is dropped.
+            if cancelled() {
+                return;
+            }
+            if let Some(slot) = slot.upgrade() {
+                *slot
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+            }
+        })
+        .is_ok()
+}
+
+/// `wasm32-unknown-unknown` has no threads: the caller scans synchronously.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn spawn_scan_worker(_job: &FilePickerScanJob) -> bool {
+    false
+}
+
+/// Read and sort one directory listing. Shared by the synchronous refresh
+/// and the background worker, so it borrows nothing from the state.
+/// Stops early, returning a partial unsorted listing the caller must
+/// discard, once `cancelled` reports `true` (checked between entries).
+fn scan_directory(
+    dir: &std::path::Path,
+    show_hidden: bool,
+    extensions: &[String],
+    mut before_metadata: impl FnMut(&std::path::Path),
+    cancelled: impl Fn() -> bool,
+) -> FilePickerScanOutcome {
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+
+    let read_dir = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) => {
+            return Err(FilePickerScanError {
+                operation: FilePickerScanOperation::ReadDirectory,
+                path: dir.to_path_buf(),
+                kind: error.kind(),
+                message: error.to_string(),
+            });
+        }
+    };
+
+    for result in read_dir {
+        if cancelled() {
+            return Ok((entries, errors));
+        }
+        let dir_entry = match result {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(FilePickerScanError {
+                    operation: FilePickerScanOperation::ReadEntry,
+                    path: dir.to_path_buf(),
+                    kind: error.kind(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        let name = dir_entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+
+        let file_type = match dir_entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                errors.push(FilePickerScanError {
+                    operation: FilePickerScanOperation::ReadFileType,
+                    path: dir_entry.path(),
+                    kind: error.kind(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        let path = dir_entry.path();
+        let is_dir = file_type.is_dir();
+
+        if !is_dir && !extensions.is_empty() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            let Some(ext) = ext else {
+                continue;
+            };
+            if !extensions.iter().any(|allowed| allowed == &ext) {
+                continue;
+            }
+        }
+
+        let size = if is_dir {
+            None
+        } else {
+            before_metadata(&path);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => Some(metadata.len()),
+                Err(error) => {
+                    errors.push(FilePickerScanError {
+                        operation: FilePickerScanOperation::ReadMetadata,
+                        path: path.clone(),
+                        kind: error.kind(),
+                        message: error.to_string(),
+                    });
+                    None
+                }
+            }
+        };
+
+        let sort_key = name.to_lowercase();
+        entries.push(FileEntry {
+            name,
+            path,
+            is_dir,
+            size,
+            sort_key,
+        });
+    }
+    if cancelled() {
+        return Ok((entries, errors));
+    }
+
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a
+            .sort_key
+            .cmp(&b.sort_key)
+            .then_with(|| a.name.cmp(&b.name)),
+    });
+    Ok((entries, errors))
 }
 
 impl Default for FilePickerState {

@@ -42,6 +42,8 @@ impl Context {
     ///
     /// Expired messages are removed before rendering. If there are no active
     /// messages, nothing is rendered and `self` is returned unchanged.
+    /// [`ToastState`] durations count rendered frames; for toasts that last a
+    /// fixed time see [`notify_for`](Self::notify_for).
     pub fn toast(&mut self, state: &mut ToastState) -> &mut Self {
         state.cleanup(self.tick);
         if state.messages.is_empty() {

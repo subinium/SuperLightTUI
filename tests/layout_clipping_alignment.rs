@@ -2,6 +2,9 @@
 //! wide-grapheme clipping, precomputed source cropping, zero-width suffixes,
 //! canvas coordinates and budgets, and flex-wrap measurement.
 
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
 use slt::widgets::ScrollState;
 use slt::{Align, Buffer, Color, Rect, Style, TestBackend};
 
@@ -426,70 +429,15 @@ fn canvas_reuse_clears_old_layers_and_labels_and_resets_color() {
 
 mod measurements {
     use super::*;
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use crate::counting_alloc::{self, PeakProbe};
 
-    struct CountingAllocator;
-    static ENABLED: AtomicBool = AtomicBool::new(false);
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    static BASE: AtomicUsize = AtomicUsize::new(0);
-    static PEAK: AtomicUsize = AtomicUsize::new(0);
-    static REQUESTED: AtomicUsize = AtomicUsize::new(0);
-    static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-    fn record(size: usize) {
-        let live = LIVE.fetch_add(size, Relaxed) + size;
-        if ENABLED.load(Relaxed) {
-            PEAK.fetch_max(live, Relaxed);
-            REQUESTED.fetch_add(size, Relaxed);
-            ALLOCS.fetch_add(1, Relaxed);
-        }
-    }
-
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let pointer = unsafe { System.alloc(layout) };
-            if !pointer.is_null() {
-                record(layout.size());
-            }
-            pointer
-        }
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            LIVE.fetch_sub(layout.size(), Relaxed);
-            unsafe {
-                System.dealloc(pointer, layout);
-            }
-        }
-        unsafe fn realloc(&self, pointer: *mut u8, old: Layout, size: usize) -> *mut u8 {
-            let result = unsafe { System.realloc(pointer, old, size) };
-            if !result.is_null() {
-                LIVE.fetch_sub(old.size(), Relaxed);
-                record(size);
-            }
-            result
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-    fn start() {
-        let base = LIVE.load(Relaxed);
-        BASE.store(base, Relaxed);
-        PEAK.store(base, Relaxed);
-        REQUESTED.store(0, Relaxed);
-        ALLOCS.store(0, Relaxed);
-        ENABLED.store(true, Relaxed);
-    }
-
-    fn stop() -> (usize, usize, usize, usize) {
-        ENABLED.store(false, Relaxed);
-        (
-            ALLOCS.load(Relaxed),
-            REQUESTED.load(Relaxed),
-            PEAK.load(Relaxed).saturating_sub(BASE.load(Relaxed)),
-            LIVE.load(Relaxed).saturating_sub(BASE.load(Relaxed)),
-        )
+    /// Allocation calls and requested bytes of one call of `f`, and the
+    /// process's peak and retained live bytes above where it started.
+    fn measured(f: impl FnOnce()) -> (usize, usize, usize, usize) {
+        let probe = PeakProbe::start();
+        let ((), cost) = counting_alloc::measure(f);
+        let heap = probe.finish();
+        (cost.allocs, cost.bytes, heap.peak, heap.retained)
     }
 
     #[test]
@@ -516,9 +464,7 @@ mod measurements {
             for _ in 0..10 {
                 tb.render(draw);
             }
-            start();
-            tb.render(draw);
-            let allocation = stop();
+            let allocation = measured(|| tb.render(draw));
             let start = std::time::Instant::now();
             for _ in 0..100 {
                 tb.render(draw);
@@ -564,24 +510,24 @@ mod measurements {
                 });
             }
             let expected = tb.buffer().content.clone();
-            let before_canvas = LIVE.load(Relaxed);
+            let before_canvas = counting_alloc::live_bytes();
             let mut canvas = slt::CanvasContext::try_new(width, height).unwrap();
             for _ in 0..10 {
                 tb.render(|ui| {
                     let _ = ui.canvas_with(&mut canvas, paint);
                 });
             }
-            let retained = LIVE.load(Relaxed).saturating_sub(before_canvas);
+            let retained = (counting_alloc::live_bytes() - before_canvas).max(0);
             assert_eq!(
                 tb.buffer().content,
                 expected,
                 "reused text/style/link output differs"
             );
-            start();
-            tb.render(|ui| {
-                let _ = ui.canvas_with(&mut canvas, paint);
+            let allocation = measured(|| {
+                tb.render(|ui| {
+                    let _ = ui.canvas_with(&mut canvas, paint);
+                });
             });
-            let allocation = stop();
             let start = std::time::Instant::now();
             for _ in 0..100 {
                 tb.render(|ui| {

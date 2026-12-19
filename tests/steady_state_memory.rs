@@ -15,9 +15,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use slt::event::Event;
+use std::time::Duration;
+
 use slt::widgets::{
-    ListState, RichLogState, StaticOutput, StreamingMarkdownState, StreamingTextState, TableState,
-    TextInputState, TextareaState, ToastLevel, ToastState,
+    ListState, RichLogState, ScreenState, StaticOutput, StreamingMarkdownState, StreamingTextState,
+    TableState, TextInputState, TextareaState, ToastLevel, ToastState,
 };
 use slt::{EventBuilder, KeyCode, TestBackend};
 
@@ -158,6 +160,63 @@ fn live_heap_is_flat_once_an_app_is_warm() {
         report.push(("keyed state, fixed keys", grew));
     }
 
+    // Issue #510: keyed state whose keys never repeat (rows keyed by an id
+    // that only grows, a window sliding down a feed) grows by one slot per
+    // key until the app releases the rows it no longer shows.
+    {
+        let mut tb = TestBackend::new(100, 30);
+        let grew = growth(|frame| {
+            tb.render(|ui| {
+                for id in frame..frame + 20 {
+                    let expanded = ui.use_state_keyed(format!("feed::row-{id}"), || false);
+                    *expanded.get_mut(ui) ^= true;
+                }
+                let first_shown = frame;
+                ui.retain_state_keyed(|key| {
+                    key.strip_prefix("feed::row-")
+                        .and_then(|id| id.parse::<usize>().ok())
+                        .is_none_or(|id| id >= first_shown)
+                });
+                assert_eq!(ui.keyed_state_count(), 20);
+            });
+        });
+        report.push(("keyed state, never-repeating keys, retained", grew));
+    }
+
+    // Issue #510: screens with names that never repeat, each pushed and
+    // popped once, release their hook segment and saved focus when the app
+    // keeps only the screens on the stack.
+    {
+        let mut tb = TestBackend::new(100, 30);
+        let mut screens = ScreenState::new("home");
+        let grew = growth(|frame| {
+            if frame % 2 == 0 {
+                screens.push(format!("detail-{frame}"));
+            } else {
+                screens.pop();
+            }
+            let current = screens.current().to_string();
+            tb.run_with_events(events_for(frame), |ui| {
+                ui.screen("home", &mut screens, |ui| {
+                    let opened = ui.use_state(|| 0u32);
+                    *opened.get_mut(ui) += 1;
+                    let _ = ui.button("open");
+                });
+                if current != "home" {
+                    ui.screen(&current, &mut screens, |ui| {
+                        let draft = ui.use_state(String::new);
+                        draft.get_mut(ui).push('x');
+                        let _ = ui.button("back");
+                    });
+                }
+                let _ = ui.retain_screen_state(&mut screens, |_| false);
+                assert!(ui.screen_state_count() <= 2);
+            });
+            assert!(screens.focus_state_count() <= 2);
+        });
+        report.push(("screens with unique names, retained", grew));
+    }
+
     // Notifications and toasts expire; pushing one per frame must plateau.
     {
         let mut tb = TestBackend::new(100, 30);
@@ -171,6 +230,22 @@ fn live_heap_is_flat_once_an_app_is_warm() {
             });
         });
         report.push(("notify and toast every frame", grew));
+    }
+
+    // Issue #508: frame-clock toasts expire on the clock, here 16 ms a frame.
+    {
+        let mut tb = TestBackend::new(100, 30);
+        let grew = growth(|frame| {
+            tb.advance_time(Duration::from_millis(16)).unwrap();
+            tb.render(|ui| {
+                ui.notify_for(
+                    &format!("copied {frame}"),
+                    ToastLevel::Info,
+                    Duration::from_secs(2),
+                );
+            });
+        });
+        report.push(("notify_for every frame", grew));
     }
 
     // Toasts pushed while their screen is not rendered still have to expire.

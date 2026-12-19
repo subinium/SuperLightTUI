@@ -6,7 +6,7 @@ use super::*;
 use std::io;
 use std::time::Duration;
 
-use crate::{Buffer, Event, KeyCode, Rect, event, terminal};
+use crate::{Buffer, Event, KeyCode, Rect, event};
 
 static PANIC_HOOK_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -524,36 +524,42 @@ fn resize_coalesce_uses_final_size_via_has_resize_flag() {
 }
 
 /// End-to-end test of the real signal-delivery wiring: install the
-/// handler, deliver a real `SIGCONT` through signal-hook's registry +
+/// handler, deliver a real `SIGTSTP` through signal-hook's registry +
 /// background thread, then drop the guard and confirm it closes the
 /// registration and joins the thread without hanging or panicking.
 ///
-/// `SIGCONT`'s default disposition is "continue", so it is safe to raise on
-/// the running test process — unlike `SIGTSTP`, which would stop the test
-/// runner. The suspend (`SIGTSTP`) sequence itself is covered hermetically
-/// by the `write_suspend_sequence` unit tests in `terminal`.
+/// While a run loop handles suspend, `SIGTSTP` neither stops the process nor
+/// touches the terminal: the signal thread only records a request for the
+/// run loop (#513), so raising it on the test process is safe here. The
+/// suspend sequence itself is covered by the `write_suspend_sequence` unit
+/// tests in `terminal` and the PTY test in `tests/pty_runtime.rs`.
 #[cfg(unix)]
 #[test]
 fn suspend_handler_installs_delivers_and_tears_down() {
     // In constrained sandboxes signal registration can fail; if so the
     // wiring under test cannot be exercised, so skip rather than flake.
-    let Ok(guard) = install_suspend_handler(terminal::test_session_snapshot()) else {
+    let Ok(guard) = install_suspend_handler() else {
         return;
     };
 
-    // Deliver a real SIGCONT; the background thread must drain it. With no
-    // prior SIGTSTP the handler's `has_terminal` guard makes this a no-op
-    // re-enter (idempotency), which is exactly what we want to verify does
-    // not corrupt state or crash the thread.
-    let _ = signal_hook::low_level::raise(signal_hook::consts::SIGCONT);
-    std::thread::sleep(Duration::from_millis(50));
-
     // While a run loop handles suspend, SIGTSTP must not take the default
-    // stop: the handler thread restores the terminal first.
+    // stop: the run loop restores the terminal first.
     assert_eq!(super::suspend::default_stop_enabled(), Some(false));
 
+    // A real SIGTSTP becomes a request for the run loop, nothing more.
+    assert!(!take_suspend_request());
+    let _ = signal_hook::low_level::raise(signal_hook::consts::SIGTSTP);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut requested = false;
+    while !requested && std::time::Instant::now() < deadline {
+        requested = take_suspend_request();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(requested, "SIGTSTP was not handed to the run loop");
+    assert!(!take_suspend_request(), "one signal, one request");
+
     // A second, overlapping run loop keeps it that way until both are gone.
-    let nested = install_suspend_handler(terminal::test_session_snapshot());
+    let nested = install_suspend_handler();
     drop(guard);
     if nested.is_ok() {
         assert_eq!(super::suspend::default_stop_enabled(), Some(false));

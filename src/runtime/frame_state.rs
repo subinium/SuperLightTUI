@@ -238,6 +238,9 @@ pub(crate) struct DiagnosticsState {
     pub fps_ema: f32,
     pub frame_started: Option<Instant>,
     pub clock_override: Option<Instant>,
+    /// Issue #508: frame-clock instant of the first frame, the zero of
+    /// `Context::time`. Set by `Context::new`.
+    pub clock_origin: Option<Instant>,
     pub frame_interval: Duration,
     pub render_duration: Duration,
     pub flush_duration: Duration,

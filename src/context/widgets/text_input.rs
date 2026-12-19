@@ -36,8 +36,8 @@ fn assert_net_change<T: PartialEq + ?Sized>(changed: bool, before: &T, now: &T) 
 
 /// Issue #465: map a cell column back to a grapheme index using the
 /// previous frame's rendered layout (`TextInputEditing::visual`).
-fn text_input_index_at(state: &TextInputState, x: u32, text_x: u32) -> usize {
-    let len = grapheme_count(&state.value);
+fn text_input_index_at(state: &mut TextInputState, x: u32, text_x: u32) -> usize {
+    let len = state.editing.index.len(&state.value);
     let visual = &state.editing.visual;
     if x < text_x {
         return visual.first().map_or(0, |&(_, idx)| idx).min(len);
@@ -228,17 +228,26 @@ impl Context {
             }
             submitted = true;
         }
-        // Clamp to the value's length by counting clusters up to the cursor
-        // only, so a cursor near the start does not measure a long value.
-        state.cursor = state.value.graphemes(true).take(state.cursor).count();
-        let input_padx = self.theme.spacing.xs();
-        // Issue #465: the bordered box below takes the next interaction slot;
-        // its previous-frame rect locates the text for mouse selection.
+        // Issue #514: the grapheme index answers this (and every lookup
+        // below) without walking the value from its start.
+        state.cursor = state.cursor.min(state.editing.index.len(&state.value));
+        let inline = state.inline;
+        let input_padx = if inline { 0 } else { self.theme.spacing.xs() };
+        // Issue #465: the bordered box (or the inline row) below takes the
+        // next interaction slot; its previous-frame rect locates the text for
+        // mouse selection.
         let box_rect = self
             .prev_hit_map
             .get(self.rollback.interaction_count)
             .copied()
             .filter(|rect| !rect.is_empty());
+        // The text starts after the left border and padding of the box; an
+        // inline row has neither.
+        let text_offset = if inline {
+            0
+        } else {
+            input_padx.saturating_add(1)
+        };
 
         if focused {
             let mut consumed_indices = Vec::new();
@@ -312,7 +321,7 @@ impl Context {
                             state,
                             mouse,
                             rect,
-                            rect.x.saturating_add(1).saturating_add(input_padx),
+                            rect.x.saturating_add(text_offset),
                             self.frame_instant,
                         )
                     {
@@ -443,7 +452,7 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Left => {
-                        let target = match state.selection() {
+                        let target = match state.selection_indexed() {
                             Some(range) if !shift && !word => range.start,
                             _ if word => textarea::prev_word_col(&state.value, state.cursor),
                             _ => state.cursor.saturating_sub(1),
@@ -452,8 +461,8 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Right => {
-                        let len = grapheme_count(&state.value);
-                        let target = match state.selection() {
+                        let len = state.editing.index.len(&state.value);
+                        let target = match state.selection_indexed() {
                             Some(range) if !shift && !word => range.end,
                             _ if word => textarea::next_word_col(&state.value, state.cursor),
                             _ => (state.cursor + 1).min(len),
@@ -466,7 +475,8 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::End => {
-                        state.move_cursor(grapheme_count(&state.value), shift);
+                        let len = state.editing.index.len(&state.value);
+                        state.move_cursor(len, shift);
                         consumed_indices.push(i);
                     }
                     KeyCode::Enter => {
@@ -510,7 +520,8 @@ impl Context {
         if state.ctrl_a_selects_all() {
             chords |= crate::runtime::CHORD_SELECT_ALL;
         }
-        if state.selection().is_some() {
+        let selection = state.selection_indexed();
+        if selection.is_some() {
             chords |= crate::runtime::CHORD_COPY_CUT;
         }
         self.set_focus_slot_chords(focus_slot, chords);
@@ -535,8 +546,15 @@ impl Context {
                 .min(matched_suggestions.len().saturating_sub(1));
         }
 
-        let visible_width = self.area_width.saturating_sub(4) as usize;
-        let selection = state.selection();
+        // An inline row is as wide as its layout slot was last frame (before
+        // the first layout, the space its parent offers); the boxed input
+        // keeps measuring the terminal width.
+        let inline_parent_row = inline && self.parent_lays_out_row();
+        let visible_width = if inline {
+            box_rect.map_or_else(|| self.available_content_size().0, |rect| rect.width) as usize
+        } else {
+            self.area_width.saturating_sub(4) as usize
+        };
         let mut visual = std::mem::take(&mut state.editing.visual);
         visual.clear();
         // Runs of `(text, selected)`; one unselected run unless a selection
@@ -561,27 +579,36 @@ impl Context {
             // index, so each rendered unit (one source cluster, or one mask
             // glyph standing in for it) advances the cursor index by one.
             //
-            // The units are read straight from the value: only the clusters
-            // up to the right edge of the field are visited, and nothing the
-            // size of the value is built.
+            // Issue #514: the grapheme index locates the cursor column and
+            // the first visible cluster, so only the clusters on screen are
+            // segmented here, wherever the cursor is in a long value.
             let masked = state.masked;
-            let display_units = || {
-                state
-                    .value
-                    .graphemes(true)
-                    .map(move |cluster| if masked { "•" } else { cluster })
+            let index = &mut state.editing.index;
+            let len = index.len(&state.value);
+            // A mask glyph is one cell wide, so a masked value's column is
+            // its cluster index.
+            let cursor_display_pos: usize = if masked {
+                state.cursor
+            } else {
+                index.locate(&state.value, state.cursor).1
             };
-
-            let cursor_display_pos: usize = display_units()
-                .take(state.cursor)
-                .map(|g| cluster_width(g).max(1) as usize)
-                .sum();
 
             let scroll_offset = if cursor_display_pos >= visible_width {
                 cursor_display_pos - visible_width + 1
             } else {
                 0
             };
+            // The first cluster that ends past the left edge, with its byte
+            // offset and starting column.
+            let (first, first_byte, first_col) = if masked {
+                let first = scroll_offset.min(len);
+                (first, index.locate(&state.value, first).0, first)
+            } else {
+                index.seek_column(&state.value, scroll_offset)
+            };
+            let display_units = state.value[first_byte..]
+                .graphemes(true)
+                .map(|cluster| if masked { "•" } else { cluster });
 
             let mut out_cells: u32 = 0;
             let push = |runs: &mut Vec<(String, bool)>, text: &str, selected: bool| match runs
@@ -595,8 +622,8 @@ impl Context {
                 let offset = runs.last().map_or(0, |(text, _)| grapheme_count(text));
                 (run, offset)
             };
-            let mut current_width: usize = 0;
-            for (idx, g) in display_units().enumerate() {
+            let mut current_width: usize = first_col;
+            for (idx, g) in (first..).zip(display_units) {
                 let cw = cluster_width(g).max(1) as usize;
                 if current_width + cw <= scroll_offset {
                     current_width += cw;
@@ -633,7 +660,7 @@ impl Context {
                 current_width += cw;
             }
             let end = visual.last().map_or(0, |&(_, idx)| idx + 1);
-            if focused && visible_width > 0 && display_units().nth(state.cursor).is_none() {
+            if focused && visible_width > 0 && state.cursor >= len {
                 push(&mut runs, "", false);
                 cursor = Some(caret(&runs));
                 push(&mut runs, "▎", false);
@@ -662,13 +689,40 @@ impl Context {
         };
 
         let masked = state.masked;
-        let mut response = self
-            .bordered(Border::Rounded)
-            .border_style(Style::new().fg(border_color))
-            .px(input_padx)
-            .col(|ui| {
-                ui.text_runs_with_cursor(&runs, input_style, selected_style, cursor, masked);
-            });
+        if inline {
+            // The row, its validation messages and its suggestions stack in
+            // one column, which is what grows to fill a `row` parent. It
+            // takes no interaction slot, so the row below keeps the one
+            // `box_rect` was read from.
+            self.commands
+                .push(Command::BeginContainer(BeginContainerArgs {
+                    direction: Direction::Column,
+                    gap: 0,
+                    align: Align::Start,
+                    align_self: None,
+                    justify: Justify::Start,
+                    border: None,
+                    border_sides: BorderSides::all(),
+                    border_style: Style::new(),
+                    bg_color: None,
+                    padding: Padding::default(),
+                    margin: Margin::default(),
+                    constraints: Constraints::default(),
+                    title: None,
+                    grow: u16::from(inline_parent_row),
+                    group_name: None,
+                }));
+        }
+        let field = if inline {
+            self.container().h(1)
+        } else {
+            self.bordered(Border::Rounded)
+                .border_style(Style::new().fg(border_color))
+                .px(input_padx)
+        };
+        let mut response = field.col(|ui| {
+            ui.text_runs_with_cursor(&runs, input_style, selected_style, cursor, masked);
+        });
         response.focused = focused;
         response.changed = old_value.is_some_and(|old| state.value != old);
         // Catches an edit that is not preceded by the copy above.
@@ -731,10 +785,37 @@ impl Context {
                     }
                 });
         }
+        if inline {
+            self.commands.push(Command::EndContainer);
+            self.rollback.last_text_idx = None;
+        }
         if let Some(begin) = a11y {
             self.a11y_end_text_input(begin, state);
         }
         response
+    }
+
+    /// Whether the innermost open container lays its children out in a row
+    /// (the root and overlays are columns).
+    fn parent_lays_out_row(&mut self) -> bool {
+        // Brings `geometry_stack` up to date with the recorded commands.
+        let _ = self.available_content_size();
+        let parent = self
+            .geometry_stack
+            .last()
+            .and_then(|&(index, _)| self.commands.get(index));
+        matches!(
+            parent,
+            Some(
+                Command::BeginContainer(BeginContainerArgs {
+                    direction: Direction::Row,
+                    ..
+                }) | Command::BeginScrollable(BeginScrollableArgs {
+                    direction: Direction::Row,
+                    ..
+                })
+            )
+        )
     }
 
     /// Render a form that groups input fields vertically.

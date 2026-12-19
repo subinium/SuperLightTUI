@@ -545,7 +545,7 @@ impl<'a> RatWorkload<'a> {
 /// [`slt::Backend`] writing ANSI into a `Vec<u8>`.
 ///
 /// `flush` mirrors `slt::Terminal::flush` (src/terminal.rs) for the paths
-/// these workloads reach: BSU, the written-span row skip plus the
+/// these workloads reach: BSU (only around a non-empty diff), the written-span row skip plus the
 /// run-coalesced diff (`__bench_flush_buffer_diff_mut_with_buf`, which calls
 /// the same `flush_buffer_diff` kernel production uses), ESU, swap, then
 /// `reset_with_bg` with the theme background exactly as `run_with`
@@ -616,6 +616,9 @@ impl slt::Backend for SltSink {
 
     fn flush(&mut self) -> io::Result<()> {
         let t = Instant::now();
+        // Like `slt::Terminal::flush` since 0.27.1 (#513): the BSU/ESU pair
+        // wraps a frame only when the diff writes something.
+        let start = self.out.len();
         self.out.extend_from_slice(BSU);
         slt::__bench_flush_buffer_diff_mut_with_buf(
             &mut self.out,
@@ -624,7 +627,11 @@ impl slt::Backend for SltSink {
             slt::ColorDepth::TrueColor,
             &mut self.run_buf,
         )?;
-        self.out.extend_from_slice(ESU);
+        if self.out.len() == start + BSU.len() {
+            self.out.truncate(start);
+        } else {
+            self.out.extend_from_slice(ESU);
+        }
         std::mem::swap(&mut self.cur, &mut self.prev);
         match self.bg {
             Some(bg) => self.cur.reset_with_bg(bg),

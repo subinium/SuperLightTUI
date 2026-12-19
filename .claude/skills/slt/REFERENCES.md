@@ -1,6 +1,6 @@
 # SLT References
 
-Targets SLT v0.27.0.
+Targets SLT v0.27.1.
 
 Load this when the user asks about feature flags, version-specific APIs, or doc locations.
 
@@ -24,9 +24,19 @@ Load this when the user asks about feature flags, version-specific APIs, or doc 
 ## Runtime defaults that change behavior
 
 - **Mouse is on by default, hover is opt-in.** `RunConfig::default()` resolves to `MouseMode::Drag` locally and `MouseMode::Click` over SSH/mosh, so `clicked` / `right_clicked` / `double_clicked` / `scroll_delta` and (locally) scrollbar and split-pane drags fire with plain `slt::run`. `hovered`, group hover and tooltips need `slt::run_with(RunConfig::default().mouse_mode(MouseMode::Hover), ...)`. `MouseMode::Off` keeps native terminal selection.
-- **Focused inputs own their keys.** `ui.key('q')` / `ui.shortcut(..)` skip the keys a focused `text_input` / `textarea` edits with, in any call order; use `ui.raw_key(c)` to see every press.
+- **Focused inputs own their keys.** `ui.key('q')` / `ui.shortcut(..)` skip the keys a focused `text_input` / `textarea` edits with, in any call order; use `ui.raw_key(c)` to see every press. A `textarea` also owns Enter / Up / Down (even one row high); a prompt above a list is a `text_input`, `TextInputState::new().inline(true)` for one borderless row.
 - **`ui.modal` traps focus (since 0.26).** It equals `modal_with(ModalOpts::default(), ..)`; `ModalOpts::new().tab_trap(false)` opts out.
 - **`RunConfig::handle_ctrl_c(true)`** is the default; pass `false` to receive Ctrl-C yourself.
+
+## v0.27.1 additions
+
+- `TextInputState::inline(bool)` builder / `inline: bool` field — `text_input` as one borderless, padding-free row (fzf-style `> query` prompt); same editing and key ownership as the boxed input. `src/widgets/text_input.rs`, recipe `docs/reference/widgets.md#inline-text-input`.
+- `MultiSelectState::max_visible(rows)` — draw a window of `rows` options that follows the cursor, plus a dim `first-last / total` line. `src/widgets/selection.rs`.
+- `FilePickerState::background_scan(bool)` — `file_picker` reads directories on a worker thread and shows `(loading)` meanwhile; `refresh()` / `try_refresh()` stay synchronous. `src/widgets/collections.rs`.
+- Frame-clock time (#508): `Context::time() -> Duration` (since the first frame, read once per frame). `Duration` twins of the tick-count animations: `Tween::over(from, to, d)`, `Keyframes::over(d)`, `Sequence::then_over(from, to, d, easing)`, `Stagger::over(from, to, d).delay_for(d)`, sampled with `value_at(ui.time())` / `reset_at(..)` / `Stagger::is_all_done_at(..)`; `Spring::tick_at(ui.time())` steps once per 16 ms. `Context::notify_for(msg, level, d)` and `Context::key_chord_within(seq, d)`. `src/anim.rs`, `src/context/runtime.rs`, `src/context/widgets/commanding.rs`.
+- `ThemeWatcher::last_error() -> Option<&ThemeLoadError>` — why the watched file is not the theme in use; `poll()` no longer prints to stderr. `src/style/theme_io.rs`.
+- `Event::key_code_release(KeyCode)` / `EventBuilder::key_code_release(KeyCode)` — release of any key, matched by `ui.key_code_release(code)`. `src/event.rs`, `src/test_utils.rs`.
+- Behavior: a frame that changes nothing writes 0 bytes (no synchronized-output pair), also with `idle_redraw(true)`; an external `SIGTSTP` suspends between frames like Ctrl+Z; an open `select` dropdown and `command_palette` scroll to keep the selection visible (wheel moves it, click picks the row under the pointer).
 
 ## v0.24 / v0.25 additions
 
@@ -105,7 +115,7 @@ These shipped in v0.20 and are NOT in older docs. Every entry verified against `
 - Details: `docs/guide/11-terminal-compatibility.md#accessibility`
 
 ### Idle frame skipping (v0.26)
-- `RunConfig::idle_redraw(false)` — opt-in: idle ticks render no frame and write no bytes (default `true` redraws every tick)
+- `RunConfig::idle_redraw(false)` — opt-in: idle ticks render no frame (default `true` redraws every tick; since 0.27.1 a redraw that changes nothing writes no bytes either)
 - `ui.request_frame()` / `ui.request_frame_after(Duration)` — ask for the next frame when showing the clock, cross-thread state or a hand-rolled `ui.tick()` animation; built-in animations, spinners, toasts, timers and tooltips request their own
 - Details: `docs/internals/performance.md#idle-cost`
 
@@ -143,9 +153,9 @@ These docs are maintained for the current release, but source and compile-tested
 
 - `docs/guide/01-quick-start.md` — current.
 - `docs/reference/cookbook.md` — composition recipes; run through `cookbook_tour`.
-- `docs/guide/06-theming.md` — current. `ThemeBuilder` `const fn` since v0.19.2.
-- `docs/guide/08-testing.md` — covers v0.19.1 EventBuilder additions. Read alongside `tests/example_snapshots/testing_report.rs` for the `record_frames` / `sequence` helpers.
-- `docs/guide/07-animation.md` — current.
+- `docs/guide/06-theming.md` — current. `ThemeBuilder` `const fn` since v0.19.2; TOML theme files and `ThemeWatcher` hot reload (`#theme-files-and-hot-reload`).
+- `docs/guide/08-testing.md` — covers the EventBuilder wrappers (v0.19.1, `key_code_release` in 0.27.1). Read alongside `tests/example_snapshots/testing_report.rs` for the `record_frames` / `sequence` helpers.
+- `docs/guide/07-animation.md` — current. `#frames-or-time` covers tick-count vs `Duration` animations (0.27.1).
 - `docs/reference/ai-guide.md` — concise overview, current.
 - `docs/guide/09-runtime-modes.md` — `run` / `run_inline` / `run_static` and `RunConfig`.
 - `docs/internals/custom-backends.md` — `Backend`, `AppState`, `frame()` low-level paths.

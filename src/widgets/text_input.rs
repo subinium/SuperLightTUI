@@ -11,6 +11,10 @@ mod code_editor;
 pub use code_editor::*;
 mod history;
 use history::{TextInputHistory, TextInputMeta, TextareaHistory, TextareaMeta};
+mod value_index;
+#[cfg(test)]
+pub(crate) use value_index::STRIDE as VALUE_INDEX_STRIDE;
+pub(crate) use value_index::ValueIndex;
 
 #[cfg(test)]
 mod edit_tracking_tests;
@@ -268,6 +272,9 @@ pub(crate) struct TextInputEditing {
     /// visible grapheme plus a trailing end entry, relative to the first text
     /// cell. Used to map mouse positions to cursor positions.
     pub(crate) visual: Vec<(u32, usize)>,
+    /// Issue #514: grapheme checkpoints of `value`, so cursor and scroll
+    /// lookups do not walk the value from its start.
+    pub(crate) index: ValueIndex,
 }
 
 /// Normalized grapheme range between an anchor and a cursor, or `None` when
@@ -380,6 +387,9 @@ pub struct TextInputState {
     pub suggestion_index: usize,
     /// Whether the suggestions popup should be rendered.
     pub show_suggestions: bool,
+    /// When `true`, the input renders as one borderless row instead of a
+    /// bordered box; see [`inline`](Self::inline). Since 0.27.1.
+    pub inline: bool,
     /// Multiple validators that produce their own error messages.
     validators: Vec<TextInputValidator>,
     /// All current validation errors from all validators.
@@ -402,6 +412,7 @@ impl std::fmt::Debug for TextInputState {
             .field("suggestions", &self.suggestions)
             .field("suggestion_index", &self.suggestion_index)
             .field("show_suggestions", &self.show_suggestions)
+            .field("inline", &self.inline)
             .field("validators_len", &self.validators.len())
             .field("validation_errors", &self.validation_errors)
             .field("focus_key", &self.focus_key)
@@ -434,6 +445,7 @@ impl Clone for TextInputState {
             suggestions: self.suggestions.clone(),
             suggestion_index: self.suggestion_index,
             show_suggestions: self.show_suggestions,
+            inline: self.inline,
             validators: Vec::new(),
             validation_errors: self.validation_errors.clone(),
             focus_key: crate::runtime::next_state_focus_key(),
@@ -458,6 +470,7 @@ impl TextInputState {
             suggestions: Vec::new(),
             suggestion_index: 0,
             show_suggestions: false,
+            inline: false,
             validators: Vec::new(),
             validation_errors: Vec::new(),
             focus_key: crate::runtime::next_state_focus_key(),
@@ -527,6 +540,52 @@ impl TextInputState {
     #[must_use]
     pub fn masked(mut self, on: bool) -> Self {
         self.masked = on;
+        self
+    }
+
+    /// Builder: render the input as one borderless row (`true`) instead of
+    /// the default bordered box.
+    ///
+    /// An inline input is exactly one row tall, with no border and no
+    /// padding: a search or command line that sits next to a prefix such as
+    /// `"> "`. It edits, scrolls and selects like the boxed input and owns the
+    /// same keys while focused (printable keys, Backspace, Delete, Left,
+    /// Right, Home, End), so Up, Down and Esc stay visible to
+    /// [`Context::key_code`](crate::Context::key_code) and Enter still reports
+    /// [`Response::submitted`](crate::Response::submitted). That keeps a
+    /// result list below the prompt navigable while the prompt has focus,
+    /// which a one-row [`textarea`](crate::Context::textarea) cannot do (it
+    /// owns Enter, Up and Down). While the suggestion popup is open, Up, Down,
+    /// Tab, Enter and Esc go to the popup instead.
+    ///
+    /// The row takes the width it is laid out in: the full width in a
+    /// column, the rest of the row in a `row` (it grows to fill it), and a
+    /// value longer than that scrolls to keep the cursor in view. Focus shows
+    /// as the caret alone, as there is no border to recolor. Validation
+    /// messages and the suggestion popup, when present, appear below the row.
+    ///
+    /// Sets the public [`inline`](TextInputState::inline) field. Since 0.27.1.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{KeyCode, TestBackend, widgets::TextInputState};
+    ///
+    /// let mut query = TextInputState::with_placeholder("search").inline(true);
+    /// let mut tb = TestBackend::new(30, 4);
+    /// tb.render(|ui| {
+    ///     let _ = ui.row(|ui| {
+    ///         ui.text("> ");
+    ///         let _ = ui.text_input(&mut query);
+    ///     });
+    ///     // Up / Down reach the app while the prompt is focused.
+    ///     let _move_up = ui.key_code(KeyCode::Up);
+    /// });
+    /// tb.assert_line(0, "> ▎search");
+    /// ```
+    #[must_use]
+    pub fn inline(mut self, on: bool) -> Self {
+        self.inline = on;
         self
     }
 
@@ -740,20 +799,40 @@ impl TextInputState {
         self.editing.last_typing = false;
     }
 
+    /// [`selection`](Self::selection) through the grapheme index (#514),
+    /// for the widget, which asks every frame.
+    pub(crate) fn selection_indexed(&mut self) -> Option<std::ops::Range<usize>> {
+        let anchor = self.editing.anchor?;
+        let len = self.editing.index.len(&self.value);
+        normalized_range(anchor.min(len), self.cursor.min(len))
+    }
+
+    /// Byte offset of grapheme `index` of the value (its length past the
+    /// end), through the grapheme index (#514).
+    fn byte_at(&mut self, index: usize) -> usize {
+        self.editing.index.locate(&self.value, index).0
+    }
+
+    /// Cursor index of the edge at byte `byte` of the value, through the
+    /// grapheme index (#514); see [`grapheme_cursor_after`].
+    fn cursor_at_byte(&mut self, byte: usize) -> usize {
+        self.editing.index.cursor_after(&self.value, byte)
+    }
+
     /// Delete the selection as one undo step. Returns `false` (and does
     /// nothing) when nothing is selected.
     pub(crate) fn delete_selection(&mut self) -> bool {
-        let Some(range) = self.selection() else {
+        let Some(range) = self.selection_indexed() else {
             // An empty `anchor == cursor` selection must not turn into a
             // real one once the delete moves the cursor.
             self.editing.anchor = None;
             return false;
         };
         self.push_undo();
-        let start = grapheme_byte(&self.value, range.start);
-        let end = grapheme_byte(&self.value, range.end);
+        let start = self.byte_at(range.start);
+        let end = self.byte_at(range.end);
         self.value.replace_range(start..end, "");
-        self.cursor = grapheme_cursor_after(&self.value, start);
+        self.cursor = self.cursor_at_byte(start);
         self.editing.anchor = None;
         self.editing.last_typing = false;
         true
@@ -772,9 +851,9 @@ impl TextInputState {
     }
 
     fn insert_text_as(&mut self, text: &str, typing: bool) -> bool {
-        if let Some(range) = self.selection() {
-            let start = grapheme_byte(&self.value, range.start);
-            let end = grapheme_byte(&self.value, range.end);
+        if let Some(range) = self.selection_indexed() {
+            let start = self.byte_at(range.start);
+            let end = self.byte_at(range.end);
             let mut base = String::with_capacity(self.value.len());
             base.push_str(&self.value[..start]);
             base.push_str(&self.value[end..]);
@@ -796,16 +875,21 @@ impl TextInputState {
         // An empty `anchor == cursor` selection (a plain click, or a drag or
         // Shift+arrow back to its start) must not grow over the inserted text.
         self.editing.anchor = None;
-        let byte = grapheme_byte(&self.value, self.cursor);
-        let Some((value, caret)) = prepare_text_insert(&self.value, byte, text, self.max_length)
-        else {
+        let byte = self.byte_at(self.cursor);
+        // Issue #514: inserting at a cluster boundary never yields more
+        // clusters than the value and the text have apart, so while that sum
+        // fits the limit the result need not be segmented to check it.
+        let max_length = self.max_length.filter(|&max| {
+            self.editing.index.len(&self.value) + text.graphemes(true).count() > max
+        });
+        let Some((value, caret)) = prepare_text_insert(&self.value, byte, text, max_length) else {
             return false;
         };
         if !(typing && self.editing.last_typing) {
             self.push_undo();
         }
-        self.cursor = grapheme_cursor_after(&value, caret);
         self.value = value;
+        self.cursor = self.cursor_at_byte(caret);
         self.editing.last_typing = typing;
         true
     }
@@ -820,10 +904,10 @@ impl TextInputState {
             return false;
         }
         self.push_undo();
-        let start = grapheme_byte(&self.value, self.cursor - 1);
-        let end = grapheme_byte(&self.value, self.cursor);
+        let start = self.byte_at(self.cursor - 1);
+        let end = self.byte_at(self.cursor);
         self.value.replace_range(start..end, "");
-        self.cursor = grapheme_cursor_after(&self.value, start);
+        self.cursor = self.cursor_at_byte(start);
         true
     }
 
@@ -833,14 +917,14 @@ impl TextInputState {
             return true;
         }
         self.editing.last_typing = false;
-        if self.cursor >= self.value.graphemes(true).count() {
+        if self.cursor >= self.editing.index.len(&self.value) {
             return false;
         }
         self.push_undo();
-        let start = grapheme_byte(&self.value, self.cursor);
-        let end = grapheme_byte(&self.value, self.cursor + 1);
+        let start = self.byte_at(self.cursor);
+        let end = self.byte_at(self.cursor + 1);
         self.value.replace_range(start..end, "");
-        self.cursor = grapheme_cursor_after(&self.value, start);
+        self.cursor = self.cursor_at_byte(start);
         true
     }
 

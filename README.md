@@ -179,7 +179,7 @@ See [the migration guide](docs/reference/migration.md) for the coordinate and ti
 
 ```toml
 [dependencies]
-superlighttui = { version = "0.27.0", features = ["async", "image"] }
+superlighttui = { version = "0.27.1", features = ["async", "image"] }
 ```
 
 | Feature | What it adds |

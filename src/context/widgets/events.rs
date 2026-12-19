@@ -12,7 +12,8 @@ use crate::runtime::TextEntryKind;
 ///
 /// Printable keys belong to the widget unless they carry a global shortcut
 /// modifier (Ctrl / Super / Meta, see #349). Cursor and deletion keys belong
-/// to it with any modifier (Ctrl+Left is word navigation). Multi-line editors
+/// to it with any modifier (Ctrl+Left is word navigation). Single-line inputs
+/// (boxed or `TextInputState::inline`) stop there; multi-line editors
 /// also own Enter, Up and Down, and code editors (#466) also own Tab,
 /// Shift+Tab, PageUp and PageDown. Everything else (Esc, Tab, F-keys,
 /// chords) stays visible to shortcut queries.
@@ -187,6 +188,15 @@ impl Context {
     /// (printable characters, Backspace, Delete, Left, Right, Home, End, and
     /// for multi-line editors Enter, Up and Down) are not reported. Keys the
     /// widget never edits with (`Esc`, `Tab`, function keys) still are.
+    ///
+    /// A focused single-line [`text_input`](Self::text_input), including one
+    /// drawn as a borderless row with
+    /// [`TextInputState::inline`](crate::widgets::TextInputState::inline),
+    /// leaves Up and Down here in any call order and reports Enter as
+    /// [`Response::submitted`](crate::Response::submitted) (it consumes the
+    /// press, so a check after the widget no longer sees it). That keeps a
+    /// result list under a search prompt navigable; a one-row
+    /// [`textarea`](Self::textarea) owns all three instead.
     pub fn key_code(&self, code: KeyCode) -> bool {
         if self.shortcuts_blocked_by_modal() {
             return false;
