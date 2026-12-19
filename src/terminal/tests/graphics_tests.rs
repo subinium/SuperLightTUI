@@ -680,12 +680,10 @@ fn issue_491_image_passes_write_nothing_without_placements() {
     };
     let rows = (passes.redrawn_rows)(&current, &previous, support);
     assert!(rows.is_empty(), "{rows:?}");
-    let mut sink = Sink::Capture(Vec::new());
+    let mut sink = Sink::capture();
     let mut manager = KittyImageManager::new();
     (passes.kitty)(&mut manager, &mut sink, &current.kitty_placements, 0).unwrap();
     (passes.sprixels)(&mut sink, &current, &previous, 0, support, &rows).unwrap();
-    let Sink::Capture(bytes) = sink else {
-        unreachable!("capture sink")
-    };
+    let bytes = sink.take_capture().expect("capture sink");
     assert!(bytes.is_empty(), "{:?}", String::from_utf8_lossy(&bytes));
 }

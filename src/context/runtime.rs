@@ -23,9 +23,6 @@ impl Context {
         // lifetime as `keyed_states`: moved out at frame start, moved back at
         // frame end (see `run_frame_kernel`).
         let mut chord = std::mem::take(&mut state.chord_states);
-        // Expire here rather than only inside `key_chord`: a prefix whose
-        // call site is no longer reached must not stay armed forever.
-        chord.expire(state.diagnostics.tick);
         // Issue #248: hand off the scheduler timer table for this frame. Same
         // lifetime as `named_states`: moved out at frame start, moved back at
         // frame end (where untouched slots are GC'd; see `run_frame_kernel`).
@@ -59,6 +56,12 @@ impl Context {
             .clock_override
             .or(diagnostics.frame_started)
             .unwrap_or_else(crate::clock::Instant::now);
+        // Issue #508: `Context::time` counts from the first frame's instant.
+        let frame_time =
+            frame_now.saturating_duration_since(*diagnostics.clock_origin.get_or_insert(frame_now));
+        // Expire here rather than only inside `key_chord`: a prefix whose
+        // call site is no longer reached must not stay armed forever.
+        chord.expire(diagnostics.tick, frame_time);
         let mut mouse_pos = layout_feedback.last_mouse_pos;
         // Issue #439: keep every press of the frame; each one is resolved to
         // its own topmost, innermost target by `response_for`.
@@ -372,6 +375,7 @@ impl Context {
             // above (also used for double-click timing) so the frame has one
             // coherent clock reading.
             frame_instant: frame_now,
+            frame_time,
             scheduler,
             frame_request: std::cell::Cell::new(None),
             // Issue #234: async task registry round-tripped like `scheduler`.
@@ -1885,21 +1889,102 @@ impl Context {
         Some(self.frame_instant.saturating_duration_since(started))
     }
 
-    /// Remove dynamic keyed state created by
-    /// [`use_state_keyed`](Self::use_state_keyed).
+    /// Frame-clock time: how long this app has run, read once at the start
+    /// of the frame (issue #508).
     ///
-    /// Returns `true` when a slot existed. Any old [`State`] handle for the
-    /// removed id becomes invalid and will panic if used before the state is
-    /// recreated by `use_state_keyed`.
+    /// Zero on the first frame, then the wall-clock time since it, on the
+    /// same clock as [`schedule`](Self::schedule), [`every`](Self::every),
+    /// [`debounce`](Self::debounce) and [`elapsed`](Self::elapsed). Every call
+    /// in one frame returns the same value. Where [`tick`](Self::tick) counts
+    /// rendered frames, this measures time, so it drives the `Duration`
+    /// forms that last the same at any tick rate: [`Tween::over`] with
+    /// [`Tween::value_at`], the other `over` / `value_at` animations,
+    /// [`Spring::tick_at`], [`notify_for`](Self::notify_for) and
+    /// [`key_chord_within`](Self::key_chord_within). Under
+    /// [`TestBackend::advance_time`](crate::TestBackend::advance_time) it
+    /// moves only when the test advances the clock.
+    ///
+    /// Reading it does not ask for another frame: something shown from it
+    /// that keeps changing should also call
+    /// [`request_frame`](Self::request_frame) (the animations do this
+    /// themselves while they run).
+    ///
+    /// [`Tween::over`]: crate::Tween::over
+    /// [`Tween::value_at`]: crate::Tween::value_at
+    /// [`Spring::tick_at`]: crate::Spring::tick_at
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::{TestBackend, Tween};
+    ///
+    /// let mut fade = Tween::over(0.0, 1.0, Duration::from_millis(300));
+    /// let mut tb = TestBackend::new(20, 1);
+    /// tb.advance_time(Duration::ZERO).unwrap(); // freeze the clock
+    /// tb.render(|ui| fade.reset_at(ui.time()));
+    /// tb.advance_time(Duration::from_millis(150)).unwrap();
+    /// tb.render(|ui| {
+    ///     assert_eq!(ui.time(), Duration::from_millis(150));
+    ///     assert_eq!(fade.value_at(ui.time()), 0.5);
+    /// });
+    /// ```
+    pub fn time(&self) -> std::time::Duration {
+        self.frame_time
+    }
+
+    /// Remove dynamic keyed state created by
+    /// [`use_state_keyed`](Self::use_state_keyed) (or an `animate_*_keyed`
+    /// call) for one id.
+    ///
+    /// Returns `true` when a slot existed. Keyed state is kept until it is
+    /// released, so an app whose keys come from data that goes away (a
+    /// deleted row, a closed document) releases them here. Any old [`State`]
+    /// handle for the removed id becomes invalid and will panic if used
+    /// before the state is recreated by `use_state_keyed`; the next
+    /// `use_state_keyed` call for the id starts from its `init` again.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # slt::TestBackend::new(20, 2).render(|ui| {
+    /// let draft = ui.use_state_keyed("doc-7::draft", String::new);
+    /// draft.get_mut(ui).push_str("unsaved");
+    /// // The document was closed: release its state.
+    /// assert!(ui.remove_state_keyed("doc-7::draft"));
+    /// assert!(!ui.remove_state_keyed("doc-7::draft"));
+    /// # });
+    /// ```
     pub fn remove_state_keyed(&mut self, id: &str) -> bool {
         self.keyed_states.remove(id).is_some()
     }
 
     /// Retain only dynamic keyed-state entries accepted by `keep`.
     ///
-    /// Returns the number of removed entries. This is intended for long-lived
-    /// dynamic lists where ids come from data and removed items should release
-    /// their per-row state.
+    /// Returns the number of removed entries. This bounds keyed state in an
+    /// app whose keys never repeat (rows keyed by an id that keeps growing):
+    /// call it once per frame, after the rows are drawn, keeping the ids that
+    /// are still live. `keep` sees every key, including other components',
+    /// so match your own prefix and keep the rest.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # let first_live_id = 40usize;
+    /// # slt::TestBackend::new(20, 2).render(|ui| {
+    /// for id in 30..50 {
+    ///     let _ = ui.use_state_keyed(format!("feed::row-{id}"), || false);
+    /// }
+    /// // Rows before `first_live_id` scrolled out of the feed for good.
+    /// let released = ui.retain_state_keyed(|key| {
+    ///     key.strip_prefix("feed::row-")
+    ///         .and_then(|id| id.parse::<usize>().ok())
+    ///         .is_none_or(|id| id >= first_live_id)
+    /// });
+    /// assert_eq!(released, 10);
+    /// assert_eq!(ui.keyed_state_count(), 10);
+    /// # });
+    /// ```
     pub fn retain_state_keyed(&mut self, mut keep: impl FnMut(&str) -> bool) -> usize {
         let before = self.keyed_states.len();
         self.keyed_states.retain(|key, _| keep(key));
@@ -2215,16 +2300,42 @@ impl Context {
     /// ```
     pub fn notify(&mut self, message: &str, level: ToastLevel) {
         let tick = self.tick;
-        self.rollback
-            .notification_queue
-            .push((message.to_string(), level, tick));
+        self.rollback.notification_queue.push((
+            message.to_string(),
+            level,
+            NotificationExpiry::ticks(tick),
+        ));
+    }
+
+    /// Show a toast notification for `duration` of frame-clock time.
+    ///
+    /// Like [`notify`](Self::notify), whose toast stays for 180 rendered
+    /// frames (about 3 s at the default 16 ms tick rate, 18 s at 100 ms), but
+    /// the toast disappears once `duration` has passed on the frame clock
+    /// ([`time`](Self::time)), whatever the tick rate.
+    ///
+    /// # Example
+    /// ```
+    /// use std::time::Duration;
+    /// # use slt::*;
+    /// # TestBackend::new(80, 24).render(|ui| {
+    /// ui.notify_for("Copied", ToastLevel::Info, Duration::from_secs(2));
+    /// # });
+    /// ```
+    pub fn notify_for(&mut self, message: &str, level: ToastLevel, duration: std::time::Duration) {
+        let deadline = self.frame_time.saturating_add(duration);
+        self.rollback.notification_queue.push((
+            message.to_string(),
+            level,
+            NotificationExpiry::deadline(deadline),
+        ));
     }
 
     pub(crate) fn render_notifications(&mut self) {
-        let tick = self.tick;
+        let (tick, time) = (self.tick, self.frame_time);
         self.rollback
             .notification_queue
-            .retain(|(_, _, created)| tick.saturating_sub(*created) < 180);
+            .retain(|(_, _, expiry)| !NotificationExpiry::passed(*expiry, tick, time));
         if self.rollback.notification_queue.is_empty() {
             return;
         }
@@ -2288,7 +2399,9 @@ impl Context {
     /// # Stale entries
     /// Keyed entries are not pruned automatically: a slot survives across
     /// frames for the lifetime of the run loop even after its item stops
-    /// rendering. Release stale slots explicitly with
+    /// rendering, so a row that scrolls away keeps its state for when it
+    /// comes back. With keys that never repeat this grows by one slot per
+    /// key; release stale slots explicitly with
     /// [`remove_state_keyed`](Self::remove_state_keyed) (one id) or
     /// [`retain_state_keyed`](Self::retain_state_keyed) (keep only live ids,
     /// e.g. once per frame for a list with churn).
@@ -2885,3 +2998,35 @@ use crate::{
     KEYMAP_REGISTRY_NAMED_STATE_KEY as KEYMAP_REGISTRY_KEY,
     STATIC_LOG_NAMED_STATE_KEY as STATIC_LOG_KEY,
 };
+
+/// Expiry of one [`Context::notify`] / [`Context::notify_for`] entry, packed
+/// into the `u64` the notification queue has carried since `notify` came
+/// first: a `notify` entry keeps its creation tick, a `notify_for` entry sets
+/// the top bit over its frame-clock deadline in milliseconds. The queue's
+/// tuple type is shared with the run loop and the accessible runtime, so the
+/// timed form fits the existing slot instead of changing it.
+struct NotificationExpiry;
+
+impl NotificationExpiry {
+    /// Marks an entry whose low bits are a deadline rather than a tick.
+    const TIMED: u64 = 1 << 63;
+    /// `notify` toasts stay this many rendered frames.
+    const TICKS: u64 = 180;
+
+    fn ticks(created: u64) -> u64 {
+        created & !Self::TIMED
+    }
+
+    fn deadline(at: std::time::Duration) -> u64 {
+        let millis = u64::try_from(at.as_millis()).unwrap_or(u64::MAX);
+        Self::TIMED | millis.min(!Self::TIMED)
+    }
+
+    fn passed(expiry: u64, tick: u64, time: std::time::Duration) -> bool {
+        if expiry & Self::TIMED == 0 {
+            tick.saturating_sub(expiry) >= Self::TICKS
+        } else {
+            u64::try_from(time.as_millis()).unwrap_or(u64::MAX) >= expiry & !Self::TIMED
+        }
+    }
+}

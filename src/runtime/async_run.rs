@@ -416,7 +416,7 @@ fn run_async_loop_inner<M: Send + 'static>(
     // Issue #263: install the unix Ctrl+Z / `fg` suspend handler for the loop.
     #[cfg(unix)]
     let _suspend_guard = if config.handle_suspend {
-        Some(install_suspend_handler(term.session_snapshot())?)
+        Some(install_suspend_handler()?)
     } else {
         None
     };

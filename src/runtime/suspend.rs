@@ -1,8 +1,32 @@
 //! Ctrl+Z suspend / resume handling for native Unix sessions.
+//!
+//! Every suspend runs on the run-loop thread, between frames. Ctrl+Z typed at
+//! the terminal arrives as a key (raw mode turns `ISIG` off). A `SIGTSTP`
+//! sent from outside (`kill -TSTP`, a job-control shell) is caught by the
+//! `slt-suspend` thread, which only records the request and wakes the input
+//! wait; the run loop then tears the session down, stops, and re-enters it
+//! when continued (#513). Writing the teardown from the signal thread let the
+//! run loop paint one more frame onto the primary screen in between.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::terminal;
+
+/// A `SIGTSTP` the run loop has not handled yet (#513).
+static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Record an external `SIGTSTP` and wake the run loop's input wait.
+fn request_suspend() {
+    SUSPEND_REQUESTED.store(true, Ordering::SeqCst);
+    crate::event::reply::interrupt_poll();
+}
+
+/// Take a pending external suspend request. The run loop calls this after
+/// each input wait and suspends when it returns `true`.
+pub(super) fn take_suspend_request() -> bool {
+    SUSPEND_REQUESTED.swap(false, Ordering::SeqCst)
+}
 
 /// Keeps `SIGTSTP` stopping the process when no run loop is handling it.
 ///
@@ -32,7 +56,6 @@ static DEFAULT_STOP: std::sync::Mutex<DefaultStop> = std::sync::Mutex::new(Defau
 #[cfg(all(feature = "crossterm", unix))]
 fn enter_suspend_scope() -> io::Result<()> {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut state = DEFAULT_STOP
         .lock()
@@ -79,12 +102,14 @@ pub(super) fn default_stop_enabled() -> Option<bool> {
         .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-/// RAII guard owning the unix suspend/resume (`SIGTSTP`/`SIGCONT`) handler
-/// thread for the duration of a run loop (issue #263).
+/// RAII guard owning the unix `SIGTSTP` handler thread for the duration of a
+/// run loop (issue #263).
 ///
 /// Dropping the guard closes the `signal-hook` registration so the background
 /// thread breaks out of `Signals::forever()` and is joined, then hands
-/// `SIGTSTP` back to its default stop (see [`DefaultStop`]).
+/// `SIGTSTP` back to its default stop (see [`DefaultStop`]). A request the
+/// loop did not reach before it ended is dropped with it: the session is
+/// being torn down anyway.
 #[cfg(all(feature = "crossterm", unix))]
 pub(super) struct SuspendGuard {
     handle: signal_hook::iterator::Handle,
@@ -103,22 +128,25 @@ impl Drop for SuspendGuard {
     }
 }
 
-/// Install the unix job-control suspend/resume handler for one run loop.
+/// Install the unix job-control suspend handler for one run loop.
 ///
-/// Spawns a `signal-hook` background thread that, on `SIGTSTP`, restores the
-/// terminal and re-raises the default-disposition stop, and on `SIGCONT`
-/// re-enters the session and flags a full redraw. Uses only signal-hook's safe
-/// API, preserving `#![forbid(unsafe_code)]`. Returns the guard that owns the
-/// thread; dropping it stops the thread and restores the default stop.
+/// Spawns a `signal-hook` background thread that turns each `SIGTSTP` into a
+/// request for the run loop ([`take_suspend_request`]) and wakes its input
+/// wait. The run loop performs the suspend itself through
+/// [`suspend_current_session`], exactly as for a typed Ctrl+Z, so no frame
+/// can be written between the teardown and the stop (#513). Uses only
+/// signal-hook's safe API, preserving `#![forbid(unsafe_code)]`. Returns the
+/// guard that owns the thread; dropping it stops the thread and restores the
+/// default stop.
 #[cfg(all(feature = "crossterm", unix))]
-pub(super) fn install_suspend_handler(
-    snapshot: terminal::SessionSnapshot,
-) -> io::Result<SuspendGuard> {
-    use signal_hook::consts::{SIGCONT, SIGTSTP};
+pub(super) fn install_suspend_handler() -> io::Result<SuspendGuard> {
+    use signal_hook::consts::SIGTSTP;
     use signal_hook::iterator::Signals;
 
     enter_suspend_scope()?;
-    let mut signals = match Signals::new([SIGTSTP, SIGCONT]) {
+    // A request left over from an earlier run loop is not this one's.
+    SUSPEND_REQUESTED.store(false, Ordering::SeqCst);
+    let mut signals = match Signals::new([SIGTSTP]) {
         Ok(signals) => signals,
         Err(error) => {
             leave_suspend_scope();
@@ -129,27 +157,12 @@ pub(super) fn install_suspend_handler(
     let spawned = std::thread::Builder::new()
         .name("slt-suspend".to_string())
         .spawn(move || {
-            // `has_terminal` tracks whether the TUI session is currently
-            // entered, so a stray SIGCONT (no prior SIGTSTP) or a repeated
-            // SIGTSTP cannot double-leave / double-enter (idempotency).
-            let mut has_terminal = true;
+            // Never touch the terminal here: the run loop may be writing a
+            // frame. Repeated signals before the loop gets to it coalesce
+            // into one suspend.
             for signal in &mut signals {
-                match signal {
-                    SIGTSTP if has_terminal => {
-                        terminal::suspend_to_shell(&snapshot);
-                        has_terminal = false;
-                        // Genuinely stop the process now that the terminal is
-                        // restored; control returns to the shell.
-                        let _ = signal_hook::low_level::emulate_default_handler(SIGTSTP);
-                    }
-                    SIGCONT if !has_terminal => {
-                        terminal::resume_from_shell(&snapshot);
-                        has_terminal = true;
-                    }
-                    // Repeated SIGTSTP/SIGCONT or out-of-order delivery is a
-                    // no-op — the `has_terminal` guard keeps enter/leave
-                    // balanced (idempotency, issue #263).
-                    _ => {}
+                if signal == SIGTSTP {
+                    request_suspend();
                 }
             }
         });
@@ -168,17 +181,22 @@ pub(super) fn install_suspend_handler(
     })
 }
 
+/// Suspend the session from the run-loop thread: restore the terminal, stop
+/// the process, and re-enter the session (flagging a full redraw) once it is
+/// continued. Used for a typed Ctrl+Z and for an external `SIGTSTP` alike.
 #[cfg(all(feature = "crossterm", unix))]
 pub(super) fn suspend_current_session(snapshot: terminal::SessionSnapshot) -> io::Result<()> {
     terminal::suspend_to_shell(&snapshot);
+    // A `SIGTSTP` that arrived up to here is satisfied by this stop.
+    SUSPEND_REQUESTED.store(false, Ordering::SeqCst);
     let result = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP);
     terminal::resume_from_shell(&snapshot);
     result?;
     Ok(())
 }
 
-/// Consume the pending full-redraw request raised by a `SIGCONT` resume and, if
-/// set, clear + repaint the whole frame (issue #263).
+/// Consume the pending full-redraw request raised by a resume and, if set,
+/// clear + repaint the whole frame (issue #263).
 ///
 /// Called at the top of each run-loop iteration. No-op on non-unix builds.
 /// Returns whether a repaint was requested, so an idle-skipping loop renders
@@ -187,7 +205,6 @@ pub(super) fn suspend_current_session(snapshot: terminal::SessionSnapshot) -> io
 pub(super) fn drain_resume_redraw(
     handle_resize: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<bool> {
-    use std::sync::atomic::Ordering;
     if terminal::NEEDS_FULL_REDRAW.swap(false, Ordering::SeqCst) {
         handle_resize()?;
         return Ok(true);

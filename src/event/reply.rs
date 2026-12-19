@@ -254,6 +254,14 @@ pub(crate) fn release_input() {
     super::native::release();
 }
 
+/// End a blocked [`poll`] early (or the next one, if none is waiting): it
+/// returns `false` unless input is already queued. Unix only; the run loop's
+/// `SIGTSTP` hand-off uses it to wake the input wait (#513).
+#[cfg(unix)]
+pub(crate) fn interrupt_poll() {
+    super::native::interrupt();
+}
+
 pub(crate) fn prepare_input() -> io::Result<()> {
     #[cfg(unix)]
     super::native::prepare()?;

@@ -13,50 +13,11 @@
 //! live delta is what the step retained. RSS is read with `ps` and includes
 //! allocator caching, so it only moves in page-sized, allocator-dependent steps.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
 use slt::TestBackend;
 use slt::widgets::{ListState, TableState};
-
-struct TrackingAlloc;
-
-static LIVE: AtomicI64 = AtomicI64::new(0);
-static REQUESTED: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: every method forwards to `System` with the caller's arguments; the
-// only addition is lock-free atomic counter updates, which never allocate.
-unsafe impl GlobalAlloc for TrackingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
-        REQUESTED.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
-        REQUESTED.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LIVE.fetch_add(new_size as i64 - layout.size() as i64, Ordering::Relaxed);
-        REQUESTED.fetch_add(new_size as u64, Ordering::Relaxed);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: TrackingAlloc = TrackingAlloc;
 
 /// Resident set size in KiB, or `None` where `ps` is unavailable.
 fn rss_kib() -> Option<u64> {
@@ -68,22 +29,22 @@ fn rss_kib() -> Option<u64> {
 }
 
 struct Probe {
-    live: i64,
-    requested: u64,
+    live: isize,
+    requested: usize,
 }
 
 impl Probe {
     fn start() -> Self {
         Self {
-            live: LIVE.load(Ordering::Relaxed),
-            requested: REQUESTED.load(Ordering::Relaxed),
+            live: counting_alloc::live_bytes(),
+            requested: counting_alloc::requested_bytes(),
         }
     }
 
     /// Print the step's requested and retained bytes and reset the baseline.
     fn step(&mut self, label: &str) {
-        let live = LIVE.load(Ordering::Relaxed);
-        let requested = REQUESTED.load(Ordering::Relaxed);
+        let live = counting_alloc::live_bytes();
+        let requested = counting_alloc::requested_bytes();
         let rss = rss_kib().map_or_else(|| "n/a".to_string(), |kib| format!("{kib} KiB"));
         eprintln!(
             "RETAINED {label:<44} requested={:>11} live_delta={:>11} live_total={:>11} rss={rss}",

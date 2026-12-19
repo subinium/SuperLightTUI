@@ -30,9 +30,6 @@ const WAKE: &str = "SLT_IDLE_WAKE";
 /// What `marker` writes around a name.
 const MARKER_PREFIX: &str = "\x1b]777;";
 const MARKER_SUFFIX: &str = "\x07";
-/// A frame whose diff is empty still brackets it: BSU (`CSI ? 2026 h`) plus
-/// ESU (`CSI ? 2026 l`), eight bytes each.
-const EMPTY_FRAME_BYTES: u64 = 16;
 /// Ends a child whose loop stopped ticking, so the test fails on its own
 /// assertion instead of on the driver timeout.
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -115,6 +112,9 @@ fn idle_pty_child() {
                 if sizes.last() != Some(&(ui.width(), ui.height())) {
                     sizes.push((ui.width(), ui.height()));
                 }
+                // A key changes the screen, so its frame writes bytes: an
+                // unchanged frame writes none (#513).
+                ui.text(format!("keys: {}", keys.len()));
                 dashboard(ui);
                 if ui.key('q') || frame_budget_spent(&frames) || ui.schedule("quit", quit_after) {
                     marker(WAKE);
@@ -411,13 +411,10 @@ fn idle_skip_renders_nothing_while_idle() {
         "idle frames rendered: {frames:?}"
     );
     // Everything the terminal received from the first paint to the wake-up:
-    // at most the empty diff of each frame in between, and nothing else.
+    // the frames in between changed nothing, so nothing at all.
     let idle_bytes = run.bytes_between_markers(SETTLED, WAKE);
-    assert!(
-        idle_bytes <= EMPTY_FRAME_BYTES * (frames.len() as u64 - 2),
-        "{idle_bytes} bytes written while idle: {}",
-        run.report
-    );
+    // #513: not even the synchronized-output pair (BSU/ESU) of an empty diff.
+    assert_eq!(idle_bytes, 0, "bytes written while idle: {}", run.report);
 }
 
 #[test]
@@ -434,12 +431,20 @@ fn default_config_still_redraws_every_tick() {
             ("SLT_IDLE_QUIT_MS", "4000"),
         ],
         json!([]),
-        &[],
+        &[SETTLED, WAKE],
     );
     let frames = run.frames().len();
     assert!(
         frames >= 60,
         "default config stopped redrawing: {frames} frames in 4 s"
+    );
+    // #513: the redrawn frames change nothing, so they write nothing, not
+    // even the synchronized-output pair: an idle frame is free.
+    assert_eq!(
+        run.bytes_between_markers(SETTLED, WAKE),
+        0,
+        "unchanged frames wrote bytes: {}",
+        run.report
     );
 }
 
@@ -549,6 +554,11 @@ fn idle_skip_shows_tooltip_after_delay_without_input() {
     );
 }
 
+/// A message sent while the loop is idle wakes it at once, not at the next
+/// tick. The tick is 1 s, so a message that waited for it would arrive about
+/// 500 ms late on average; correct delivery takes a few milliseconds. The
+/// 250 ms bound separates the two by a wide margin on a loaded runner, where
+/// a 16 ms tick (2 ms apart from the old 20 ms bound) did not.
 #[cfg(feature = "async")]
 #[test]
 fn idle_skip_delivers_async_messages_promptly() {
@@ -560,6 +570,7 @@ fn idle_skip_delivers_async_messages_promptly() {
             // The run ends at the last message; the timer is a watchdog.
             &[
                 ("SLT_IDLE_SKIP", skip),
+                ("SLT_IDLE_TICK_MS", "1000"),
                 ("SLT_IDLE_QUIT_MS", &WATCHDOG.as_millis().to_string()),
             ],
             json!([]),
@@ -584,7 +595,7 @@ fn idle_skip_delivers_async_messages_promptly() {
             );
         }
     }
-    assert!(p95[1] < 20.0, "skip-mode message p95 {:.2} ms", p95[1]);
+    assert!(p95[1] < 250.0, "skip-mode message p95 {:.2} ms", p95[1]);
 }
 
 /// Idle CPU, output bytes and frames over 30 s at 200x60 (docs/internals/performance.md,

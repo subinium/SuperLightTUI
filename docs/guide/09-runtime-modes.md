@@ -153,6 +153,12 @@ returns `None`. Windows does not perform raw console probes. Cached values,
 environment policy and ioctl metrics remain available. No background stdin
 reader survives a successful, partial or silent query deadline.
 
+The Kitty keyboard push on an identified direct terminal depends on what the
+startup probe actually got back. When it got no reply at all (the terminal
+stayed silent, or the probe could not be sent because native input ownership
+had already begun), the push follows the multiplexer policy alone, as on
+hosts where automatic queries do not run.
+
 A query made before a run loop starts (`slt::detect_color_scheme()`,
 `slt::read_clipboard()`, `slt::capabilities()`) switches the terminal to raw
 mode for the duration of the query and restores the previous mode afterwards,
@@ -207,6 +213,12 @@ fatal error and permits a subsequent session.
 Both `Terminal` and `InlineTerminal` wrap stdout in `BufWriter::with_capacity(65536, _)`. Every queued ANSI sequence — cursor moves, style deltas, raw sequences, Kitty placements — accumulates in a 64 KiB buffer and is committed with a single `flush()` per frame. This collapses what was previously dozens to thousands of individual `write` syscalls per frame into one, which materially reduces overhead for high-frequency rendering (charts, animations, image-heavy frames).
 
 The contract for custom backends is unchanged: `Backend::flush()` is still called once per frame and may itself defer or batch writes however it likes.
+
+With synchronized output on, the frame's cells, images and raw sequences are wrapped in `CSI ? 2026 h` … `CSI ? 2026 l`. Since 0.27.1 the pair is written only when the frame writes something, so a frame that changes nothing writes no bytes, even with `idle_redraw(true)`. A cursor-only change is written after the update ends, as before.
+
+### Suspend and resume (Unix)
+
+Ctrl+Z typed at the terminal and a `SIGTSTP` sent from outside (`kill -TSTP`, job control) take the same path: the run loop finishes the frame it is writing, restores the terminal (alternate screen, cursor, raw mode, paste, focus, mouse and Kitty keyboard modes) and stops. `fg` re-enters the session and repaints the whole screen. Because the suspend happens between frames, no frame can land on the shell's screen after the teardown; a frame closure that blocks also delays the suspend until it returns. `RunConfig::handle_suspend(false)` turns this off and delivers Ctrl+Z as a key.
 
 ### Terminal side effects go through the built-in flush (v0.26)
 

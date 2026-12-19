@@ -162,13 +162,16 @@ impl ThemeFile {
 /// Requires the `theme-watch` feature. The watcher runs `notify`'s own
 /// background thread and buffers change events on a channel; [`poll`] drains
 /// the channel, re-reads the file, and returns the freshly parsed
-/// [`ThemeFile`]. On a parse error it logs context to stderr and keeps the last
-/// good theme, so a half-saved edit never breaks the running app.
+/// [`ThemeFile`]. When the file cannot be read or parsed it keeps the last
+/// good theme, so a half-saved edit never breaks the running app, and reports
+/// why through [`last_error`]. Nothing is printed: a message on stderr would
+/// land on top of a full-screen UI.
 ///
 /// Designed for SLT's immediate-mode loop: call [`poll`] once per frame and
 /// apply the result via [`crate::Context::set_theme`].
 ///
 /// [`poll`]: ThemeWatcher::poll
+/// [`last_error`]: ThemeWatcher::last_error
 ///
 /// # Example
 ///
@@ -179,6 +182,9 @@ impl ThemeFile {
 /// slt::run(move |ui| {
 ///     if let Some(tf) = watcher.poll() {
 ///         ui.set_theme(tf.theme);
+///     }
+///     if let Some(error) = watcher.last_error() {
+///         ui.text(format!("theme.toml not applied: {error}"));
 ///     }
 ///     ui.button("Themed");
 /// })
@@ -193,6 +199,15 @@ pub struct ThemeWatcher {
     path: std::path::PathBuf,
     last_source: String,
     last_good: ThemeFile,
+    /// Why `last_source` did not parse, if it did not.
+    ///
+    /// Both error fields are wrapped in `AssertUnwindSafe` so the watcher
+    /// stays `UnwindSafe` and `RefUnwindSafe`, as it was before they were
+    /// added: an `io::Error` is neither. Each field is only ever replaced
+    /// whole through `&mut self`, so a panic cannot leave one half-written.
+    parse_error: std::panic::AssertUnwindSafe<Option<ThemeLoadError>>,
+    /// Why the most recent re-read failed, if it did.
+    read_error: std::panic::AssertUnwindSafe<Option<ThemeLoadError>>,
 }
 
 #[cfg(feature = "theme-watch")]
@@ -261,6 +276,8 @@ impl ThemeWatcher {
             path,
             last_source,
             last_good,
+            parse_error: std::panic::AssertUnwindSafe(None),
+            read_error: std::panic::AssertUnwindSafe(None),
         })
     }
 
@@ -270,15 +287,46 @@ impl ThemeWatcher {
         &self.last_good
     }
 
+    /// Why the watched file is not the theme in use, if it is not.
+    ///
+    /// Set when [`poll`](ThemeWatcher::poll) skipped a reload because the file
+    /// could not be read ([`ThemeLoadError::Io`], for example while an editor
+    /// replaces it) or did not parse ([`ThemeLoadError::Parse`]).
+    /// [`current`](ThemeWatcher::current) still holds the last good theme
+    /// then. Cleared once the file is readable again and its contents parse,
+    /// so the app can show the message for as long as it applies.
+    ///
+    /// Since 0.27.1.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use slt::{ThemeLoadError, ThemeWatcher};
+    ///
+    /// let mut watcher = ThemeWatcher::new("theme.toml").unwrap();
+    /// let _ = watcher.poll();
+    /// let status = match watcher.last_error() {
+    ///     Some(ThemeLoadError::Parse(message)) => format!("fix theme.toml: {message}"),
+    ///     Some(error) => format!("theme.toml: {error}"),
+    ///     None => String::new(),
+    /// };
+    /// # let _ = status;
+    /// ```
+    pub fn last_error(&self) -> Option<&ThemeLoadError> {
+        self.read_error.0.as_ref().or(self.parse_error.0.as_ref())
+    }
+
     /// Non-blocking poll for a hot-reloaded theme.
     ///
     /// Drains pending filesystem events; if any occurred, re-reads and parses
     /// the watched file. Returns `Some(theme)` only when the file changed *and*
-    /// parsed cleanly. Returns `None` when nothing changed, or when the new
-    /// contents failed to parse — in which case the previous theme is retained
-    /// (accessible via [`ThemeWatcher::current`]) and a message is logged to
-    /// stderr. An empty file is taken for a save in progress and ignored, so
-    /// emptying the file does not reset the theme.
+    /// parsed cleanly. Returns `None` when nothing changed, or when the file
+    /// could not be read or the new contents failed to parse — in which case
+    /// the previous theme is retained (accessible via
+    /// [`ThemeWatcher::current`]) and the reason is available from
+    /// [`ThemeWatcher::last_error`]. Nothing is written to stderr. An empty
+    /// file is taken for a save in progress and ignored, so emptying the file
+    /// does not reset the theme.
     ///
     /// # Example
     ///
@@ -290,10 +338,6 @@ impl ThemeWatcher {
     ///     println!("reloaded: {:?}", tf.theme.primary);
     /// }
     /// ```
-    #[expect(
-        clippy::print_stderr,
-        reason = "hot reload reports why a half-saved theme was skipped without aborting the app"
-    )]
     pub fn poll(&mut self) -> Option<ThemeFile> {
         // Drain all buffered events; a burst of writes collapses to one reload.
         let mut changed = false;
@@ -307,14 +351,12 @@ impl ThemeWatcher {
         let source = match std::fs::read_to_string(&self.path) {
             Ok(source) => source,
             Err(e) => {
-                eprintln!(
-                    "slt: theme hot-reload skipped for {}: {}",
-                    self.path.display(),
-                    ThemeLoadError::Io(e)
-                );
+                // #513: kept for `last_error`; printing here wrote over the UI.
+                self.read_error.0 = Some(ThemeLoadError::Io(e));
                 return None;
             }
         };
+        self.read_error.0 = None;
         // Most editors and `fs::write` truncate the file and then write it.
         // Read in between, the file is empty, and an empty file is valid
         // TOML that parses to the default theme: the app would flash that
@@ -329,15 +371,13 @@ impl ThemeWatcher {
 
         match ThemeFile::from_toml_str(&source) {
             Ok(tf) => {
+                self.parse_error.0 = None;
                 self.last_good = tf.clone();
                 Some(tf)
             }
             Err(e) => {
                 // Keep the last good theme; never panic on a half-saved file.
-                eprintln!(
-                    "slt: theme hot-reload skipped for {}: {e}",
-                    self.path.display()
-                );
+                self.parse_error.0 = Some(e);
                 None
             }
         }
@@ -558,17 +598,45 @@ mod watch_tests {
     use crate::Color;
     use std::time::{Duration, Instant};
 
-    /// Spin on poll() until it returns a theme or the deadline elapses.
-    fn poll_until_change(watcher: &mut ThemeWatcher, timeout: Duration) -> Option<ThemeFile> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(tf) = watcher.poll() {
-                return Some(tf);
+    /// Hands the watcher's filesystem events to `poll()` at known points.
+    ///
+    /// A check that `poll()` ignores a change has to know `poll()` handled an
+    /// event while that change was on disk: sleeping and then polling passes
+    /// vacuously when the event comes late. The gate takes the receiving end
+    /// of the watcher's notify channel and gives `poll()` a channel the test
+    /// fills. `poll()` itself is unchanged: it still drains its channel and
+    /// re-reads the file.
+    struct EventGate {
+        from_notify: std::sync::mpsc::Receiver<()>,
+        to_poll: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl EventGate {
+        fn install(watcher: &mut ThemeWatcher) -> Self {
+            let (to_poll, rx) = std::sync::mpsc::sync_channel(1);
+            let from_notify = std::mem::replace(&mut watcher.rx, rx);
+            Self {
+                from_notify,
+                to_poll,
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        /// Write `contents` to `path`, wait for notify to report an event,
+        /// and queue one for `poll()`. `poll()` re-reads the whole file, so
+        /// whichever event arrives, the next `poll()` sees what this wrote.
+        fn write(&self, path: &std::path::Path, contents: &str) {
+            while self.from_notify.try_recv().is_ok() {}
+            std::fs::write(path, contents).unwrap();
+            self.from_notify
+                .recv_timeout(Duration::from_secs(5))
+                .expect("notify reported no event for the write within 5 s");
+            self.queue_event();
+        }
+
+        /// Queue an event for `poll()` without a filesystem change, like the
+        /// one some backends send when a watch is registered.
+        fn queue_event(&self) {
+            let _ = self.to_poll.try_send(());
         }
     }
 
@@ -591,51 +659,140 @@ mod watch_tests {
     #[test]
     fn watcher_reports_changes_and_survives_bad_toml() {
         let path = temp_path("theme.toml");
-        std::fs::write(&path, "[theme]\nprimary = \"#0000ff\"\n").unwrap();
+        let blue = "[theme]\nprimary = \"#0000ff\"\n";
+        std::fs::write(&path, blue).unwrap();
 
         let mut watcher = ThemeWatcher::new(&path).unwrap();
         assert_eq!(watcher.current().theme.primary, Color::Rgb(0, 0, 255));
+        // From here on every `poll()` handles an event with the content under
+        // test on disk, so `None` means "seen and ignored", never "not seen
+        // yet" (#515).
+        let gate = EventGate::install(&mut watcher);
 
         // Registration events and same-content rewrites are not reloads.
+        gate.queue_event();
         assert!(watcher.poll().is_none());
-        std::fs::write(&path, "[theme]\nprimary = \"#0000ff\"\n").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        gate.write(&path, blue);
         assert!(watcher.poll().is_none());
 
         // The parent directory is watched for atomic saves, but sibling files
         // must not trigger a reload of the theme.
         let sibling = path.with_file_name("unrelated.toml");
-        std::fs::write(&sibling, "unrelated = true\n").unwrap();
         for i in 0..1_024 {
             std::fs::write(&sibling, format!("unrelated = {i}\n")).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(200));
+        gate.write(&sibling, "unrelated = true\n");
         assert!(watcher.poll().is_none());
 
         // Rewrite with a new primary; expect a reload.
-        std::fs::write(&path, "[theme]\nprimary = \"#ff0000\"\n").unwrap();
-        let reloaded = poll_until_change(&mut watcher, Duration::from_secs(5))
-            .expect("watcher should observe the rewrite");
+        gate.write(&path, "[theme]\nprimary = \"#ff0000\"\n");
+        let reloaded = watcher
+            .poll()
+            .expect("a new primary on disk should be a reload");
         assert_eq!(reloaded.theme.primary, Color::Rgb(255, 0, 0));
         assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
 
         // A file caught between truncation and the write that follows is
         // empty. It must not be reported as a reload to the default theme.
-        std::fs::write(&path, "").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        gate.write(&path, "");
         assert!(watcher.poll().is_none());
         assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
-        std::fs::write(&path, "[theme]\nprimary = \"#00ff00\"\n").unwrap();
-        let reloaded = poll_until_change(&mut watcher, Duration::from_secs(5))
-            .expect("watcher should observe the write after the truncation");
+        gate.write(&path, "[theme]\nprimary = \"#00ff00\"\n");
+        let reloaded = watcher
+            .poll()
+            .expect("the write after the truncation should be a reload");
         assert_eq!(reloaded.theme.primary, Color::Rgb(0, 255, 0));
 
-        // Write invalid TOML: poll() must not surface it and must keep last good.
-        std::fs::write(&path, "this = is [ not valid").unwrap();
-        // Give notify a moment, then drain — should never return Some.
-        std::thread::sleep(Duration::from_millis(200));
+        // Invalid TOML: poll() must not surface it and must keep last good.
+        gate.write(&path, "this = is [ not valid");
         assert!(watcher.poll().is_none());
         assert_eq!(watcher.current().theme.primary, Color::Rgb(0, 255, 0));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The watcher keeps the auto traits it had in 0.27.0; the error fields
+    /// added for `last_error` must not take any away.
+    #[test]
+    fn watcher_keeps_its_auto_traits() {
+        fn assert_traits<T: Send + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_traits::<ThemeWatcher>();
+    }
+
+    /// Spin on poll() until `done` holds or the deadline elapses.
+    fn poll_until(
+        watcher: &mut ThemeWatcher,
+        timeout: Duration,
+        mut done: impl FnMut(&ThemeWatcher) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = watcher.poll();
+            if done(watcher) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// #513: a skipped reload is reported through `last_error`, not stderr,
+    /// and the report clears once the file is usable again.
+    #[test]
+    fn watcher_reports_skipped_reloads_through_last_error() {
+        let path = temp_path("theme.toml");
+        let good = "[theme]\nprimary = \"#0000ff\"\n";
+        std::fs::write(&path, good).unwrap();
+        let mut watcher = ThemeWatcher::new(&path).unwrap();
+        assert!(watcher.last_error().is_none());
+
+        // A parse error is kept while the file stays broken.
+        std::fs::write(&path, "this = is [ not valid").unwrap();
+        assert!(
+            poll_until(&mut watcher, Duration::from_secs(5), |w| {
+                matches!(w.last_error(), Some(ThemeLoadError::Parse(_)))
+            }),
+            "parse error not reported"
+        );
+        assert_eq!(watcher.current().theme.primary, Color::Rgb(0, 0, 255));
+        assert!(watcher.poll().is_none());
+        assert!(matches!(
+            watcher.last_error(),
+            Some(ThemeLoadError::Parse(_))
+        ));
+
+        // A good save clears it.
+        std::fs::write(&path, "[theme]\nprimary = \"#ff0000\"\n").unwrap();
+        assert!(
+            poll_until(&mut watcher, Duration::from_secs(5), |w| {
+                w.last_error().is_none()
+            }),
+            "error not cleared: {:?}",
+            watcher.last_error()
+        );
+        assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
+
+        // A file that disappears is a read error; the theme stays.
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            poll_until(&mut watcher, Duration::from_secs(5), |w| {
+                matches!(w.last_error(), Some(ThemeLoadError::Io(_)))
+            }),
+            "read error not reported"
+        );
+        assert_eq!(watcher.current().theme.primary, Color::Rgb(255, 0, 0));
+
+        // The same contents coming back end the read error without a reload.
+        std::fs::write(&path, "[theme]\nprimary = \"#ff0000\"\n").unwrap();
+        assert!(
+            poll_until(&mut watcher, Duration::from_secs(5), |w| {
+                w.last_error().is_none()
+            }),
+            "read error not cleared: {:?}",
+            watcher.last_error()
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

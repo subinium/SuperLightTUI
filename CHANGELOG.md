@@ -2,6 +2,68 @@
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-19
+
+### Added
+
+- `TextInputState::new().inline(true)` draws `text_input` as one borderless
+  row, for `> query` prompts above a list. It keeps the single-line key
+  ownership, so Up, Down and Enter still reach the app while it has focus
+  (unless its suggestion popup is open); a one-row `textarea` used for the
+  same purpose owns them.
+- Time-based animation and timeouts driven by the frame clock, which last the
+  same at any tick rate (#508): `Context::time`, `Tween::over`,
+  `Keyframes::over`, `Sequence::then_over`, `Stagger::over` and `delay_for`,
+  `value_at` / `reset_at` / `is_all_done_at`, `Spring::tick_at`,
+  `Context::notify_for` and `Context::key_chord_within`. The tick-based forms
+  are unchanged and count rendered frames.
+- `MultiSelectState::max_visible(rows)` shows a scrolling window of the
+  options (#511).
+- `FilePickerState::background_scan(true)` reads directories on a worker
+  thread, so a slow or very large directory no longer blocks frames (#512).
+- `ThemeWatcher::last_error()` reports a reload that was skipped (#513).
+- `Event::key_code_release(KeyCode)` and `EventBuilder::key_code_release`
+  build a key release for any key, including Enter and the arrows (#515).
+
+### Fixed
+
+- The open `select` dropdown and the `command_palette` scroll to keep the
+  highlighted row visible; the palette also takes the mouse wheel and clicks
+  on its rows (#511).
+- A `SIGTSTP` sent from outside (`kill -TSTP`) suspends on the run-loop thread
+  between frames, so no frame is drawn over the shell after the terminal is
+  restored (#513).
+- The Kitty keyboard protocol is pushed according to whether the capability
+  probe actually answered, not whether it was allowed to run (#513).
+- `ThemeWatcher::poll` no longer prints to stderr, which wrote over a
+  full-screen UI (#513).
+
+### Perf
+
+- An unchanged frame writes nothing; it used to write a 16-byte
+  synchronized-output pair (#513).
+- `text_input` no longer walks a long value from the start every frame, and no
+  longer recounts it against `max_length` on each keystroke (#514).
+
+### Docs
+
+- How to release keyed and per-screen hook state in long-running apps
+  (`retain_state_keyed`, `remove_state_keyed`, `retain_screen_state`), with
+  soak tests for keys that never repeat (#510).
+- The 0.25 to 0.26 migration notes say that a `textarea`, even one row high,
+  owns Enter, Up and Down.
+
+### Tests
+
+- One shared counting allocator in `tests/support/`; 13 small test binaries
+  merged into two (81 to 70 link steps); coverage for `key_code_release`,
+  `is_group_focused`, `bar_chart_grouped_with` and every `*_colored` variant;
+  the theme-watcher test can no longer pass when a file event arrives late
+  (#515).
+- The idle async-message latency test uses a 1 s tick, so a message that waited
+  for the next tick (about 500 ms) and prompt delivery (a few milliseconds) are
+  far apart even on a loaded runner.
+
 ## [0.27.0] - 2026-12-19
 
 ### Highlights

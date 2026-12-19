@@ -171,7 +171,7 @@ fn run_with_inner(config: RunConfig, mut f: impl FnMut(&mut Context)) -> io::Res
     // Issue #263: install the unix Ctrl+Z / `fg` suspend handler for the loop.
     #[cfg(unix)]
     let _suspend_guard = if config.handle_suspend {
-        Some(install_suspend_handler(term.session_snapshot())?)
+        Some(install_suspend_handler()?)
     } else {
         None
     };
@@ -371,7 +371,7 @@ fn run_inline_with_inner(
     // Issue #263: install the unix Ctrl+Z / `fg` suspend handler for the loop.
     #[cfg(unix)]
     let _suspend_guard = if config.handle_suspend {
-        Some(install_suspend_handler(term.session_snapshot())?)
+        Some(install_suspend_handler()?)
     } else {
         None
     };
@@ -510,7 +510,7 @@ fn run_static_with_inner(
     // Issue #263: install the unix Ctrl+Z / `fg` suspend handler for the loop.
     #[cfg(unix)]
     let _suspend_guard = if config.handle_suspend {
-        Some(install_suspend_handler(term.session_snapshot())?)
+        Some(install_suspend_handler()?)
     } else {
         None
     };
@@ -711,7 +711,7 @@ pub(super) fn input_wait(state: &FrameState, config: &RunConfig, size: (u32, u32
 /// terminal size (`handle_resize` re-reads `terminal::size()`). Dragging a
 /// window edge can emit dozens of `Event::Resize` per poll; firing the
 /// `Clear(All)` + double realloc + `size()` syscall for each is wasted work
-/// when only the last geometry survives. The SIGCONT/resume redraw path in
+/// when only the last geometry survives. The resume redraw path in
 /// [`run_with`] is unaffected — it calls `handle_resize` directly, outside this
 /// function.
 /// The `RunConfig` input settings the poller applies, with the mouse mode
@@ -833,6 +833,14 @@ pub(super) fn poll_events(
 
     if has_resize {
         clear_frame_layout_cache(state);
+    }
+
+    // #513: a `SIGTSTP` from outside (`kill -TSTP`) only records a request
+    // and ends the wait above. Suspending here, on the run-loop thread and
+    // between frames, keeps a frame from landing after the teardown.
+    #[cfg(unix)]
+    if handle_suspend && take_suspend_request() {
+        on_suspend()?;
     }
 
     Ok(true)

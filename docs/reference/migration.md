@@ -119,7 +119,12 @@ current APIs, see `docs/guide/03-patterns.md` and `docs/reference/cookbook.md`.
   the widgets. If your app read typed characters through `ui.key(..)` on
   purpose (for example a vim-style mode that also feeds an input), switch those
   reads to `ui.raw_key(c)` / `ui.raw_key_code(..)`. New `ui.shortcut(code,
-  modifiers)` matches modifiers exactly.
+  modifiers)` matches modifiers exactly. A `textarea` also owns Enter, Up
+  and Down, even one row high: an app that used a one-row `textarea` as a
+  search box above a list stops seeing Enter and the arrow keys while the box
+  has focus. Use `text_input`, which leaves Enter, Up and Down to the app
+  (since 0.27.1 `TextInputState::new().inline(true)` draws it as one
+  borderless row), or read those keys with `ui.raw_key_code(..)`.
 - **Focus identity (#454).** Focus now stays on the same `text_input` /
   `textarea` / form field / named slot when focusables appear or disappear
   before it, instead of staying on the same slot number. Keep each widget's

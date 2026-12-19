@@ -702,3 +702,53 @@ proptest::proptest! {
         proptest::prop_assert!(s.value <= s.max);
     }
 }
+
+/// Issue #514: with the cursor at the end of a long value, a frame segments
+/// the clusters it draws plus at most one checkpoint stride, not the value;
+/// typing at the end re-segments from the last checkpoint, and a value near
+/// `max_length` is not re-segmented to check the limit.
+#[test]
+fn text_input_frames_do_not_walk_a_long_value() {
+    use crate::widgets::VALUE_INDEX_STRIDE as STRIDE;
+
+    let walked = |input: &TextInputState| input.editing.index.walked;
+    let width = 40u32;
+    // A bound per frame: the drawn clusters plus a stride or two for the
+    // lookups (cursor, first visible cluster, cursor placement).
+    let budget = width as usize + 4 * STRIDE;
+    for (masked, inline) in [(false, false), (true, false), (false, true)] {
+        let mut input = TextInputState::new()
+            .masked(masked)
+            .inline(inline)
+            .max_length(20_001);
+        input.set_value("가나".repeat(10_000));
+        assert_eq!(input.cursor, 20_000);
+        let mut backend = TestBackend::new(width, 4);
+        backend.render(|ui| {
+            let _ = ui.text_input(&mut input);
+        });
+
+        let before = walked(&input);
+        backend.render(|ui| {
+            let _ = ui.text_input(&mut input);
+        });
+        let idle = walked(&input) - before;
+        assert!(idle <= budget, "idle frame walked {idle} clusters");
+
+        let before = walked(&input);
+        backend.run_with_events(EventBuilder::new().key('x').build(), |ui| {
+            let _ = ui.text_input(&mut input);
+        });
+        let typed = walked(&input) - before;
+        assert!(typed <= budget, "typing walked {typed} clusters");
+        assert!(input.value.ends_with("나x"));
+        assert_eq!(input.cursor, 20_001);
+        backend.assert_contains(if masked { "••▎" } else { "나x▎" });
+
+        // At the limit the next character is rejected, as before.
+        backend.run_with_events(EventBuilder::new().key('y').build(), |ui| {
+            let _ = ui.text_input(&mut input);
+        });
+        assert!(input.value.ends_with("나x"));
+    }
+}

@@ -13,7 +13,6 @@ use crossterm::event::{
 #[cfg(windows)]
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::style::{Attribute, Print, ResetColor, SetAttribute};
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use crossterm::{cursor, execute, queue, terminal};
 
 #[cfg(test)]
@@ -98,15 +97,27 @@ fn buffer_pair(area: Rect) -> (Buffer, Buffer) {
 
 /// Output sink for a [`Terminal`] / [`InlineTerminal`] flush pipeline.
 ///
-/// The production path is always [`Sink::Stdout`], a `BufWriter<Stdout>` — its
-/// byte stream and buffering are byte-for-byte identical to the pre-seam code
+/// The production path is always [`SinkOut::Stdout`], a `BufWriter<Stdout>`
 /// (the [`Write`] impl below is a thin delegation, so the hot path is
 /// unchanged). When the `pty-test` dev feature (or `cfg(test)`) is enabled, a
-/// second [`Sink::Capture`] variant lets the PTY test harness drive the *real*
-/// flush emitters into an in-process `Vec<u8>` instead of a terminal, so the
-/// emitted escape / image-protocol bytes can be asserted end-to-end. The
-/// capture variant never exists in a default build.
-pub(crate) enum Sink {
+/// second [`SinkOut::Capture`] variant lets the PTY test harness drive the
+/// *real* flush emitters into an in-process `Vec<u8>` instead of a terminal,
+/// so the emitted escape / image-protocol bytes can be asserted end-to-end.
+/// The capture variant never exists in a default build.
+///
+/// The sink can also hold a prefix back until the next byte is written
+/// ([`Sink::defer`]): a frame opens its synchronized update that way, so a
+/// frame that changes nothing writes nothing (#513).
+pub(crate) struct Sink {
+    out: SinkOut,
+    /// Written ahead of the next non-empty write, then cleared.
+    deferred: Option<&'static [u8]>,
+    /// The deferred prefix was written since the last [`Sink::defer`].
+    deferred_written: bool,
+}
+
+/// Where a [`Sink`] writes.
+pub(crate) enum SinkOut {
     /// Production sink: buffered stdout.
     Stdout(BufWriter<Stdout>),
     /// Test sink: in-process byte capture, used only by the PTY harness.
@@ -114,24 +125,104 @@ pub(crate) enum Sink {
     Capture(Vec<u8>),
 }
 
-impl Write for Sink {
+impl Sink {
+    fn new(out: SinkOut) -> Self {
+        Self {
+            out,
+            deferred: None,
+            deferred_written: false,
+        }
+    }
+
+    /// Production sink: `stdout` behind a 64 KiB buffer.
+    fn stdout(stdout: Stdout) -> Self {
+        Self::new(SinkOut::Stdout(BufWriter::with_capacity(65536, stdout)))
+    }
+
+    /// In-process byte capture for the PTY harness and unit tests.
+    #[cfg(any(test, feature = "pty-test"))]
+    pub(crate) fn capture() -> Self {
+        Self::new(SinkOut::Capture(Vec::new()))
+    }
+
+    /// Drain the captured bytes; `None` for a stdout sink.
+    #[cfg(any(test, feature = "pty-test"))]
+    pub(crate) fn take_capture(&mut self) -> Option<Vec<u8>> {
+        match &mut self.out {
+            SinkOut::Capture(bytes) => Some(std::mem::take(bytes)),
+            SinkOut::Stdout(_) => None,
+        }
+    }
+
+    /// Write `prefix` just before the next byte written, if any is (#513).
+    fn defer(&mut self, prefix: &'static [u8]) {
+        self.deferred = Some(prefix);
+        self.deferred_written = false;
+    }
+
+    /// Drop a deferred prefix nothing followed. Returns whether it was
+    /// written, so the caller knows whether to write the matching end.
+    fn settle_deferred(&mut self) -> bool {
+        self.deferred = None;
+        std::mem::take(&mut self.deferred_written)
+    }
+}
+
+impl Write for SinkOut {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Sink::Stdout(w) => w.write(buf),
+            SinkOut::Stdout(w) => w.write(buf),
             #[cfg(any(test, feature = "pty-test"))]
-            Sink::Capture(v) => v.write(buf),
+            SinkOut::Capture(v) => v.write(buf),
         }
     }
 
     #[inline]
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Sink::Stdout(w) => w.flush(),
+            SinkOut::Stdout(w) => w.flush(),
             #[cfg(any(test, feature = "pty-test"))]
-            Sink::Capture(v) => v.flush(),
+            SinkOut::Capture(v) => v.flush(),
         }
     }
+}
+
+impl Write for Sink {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty()
+            && let Some(prefix) = self.deferred.take()
+        {
+            self.out.write_all(prefix)?;
+            self.deferred_written = true;
+        }
+        self.out.write(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Begin / end synchronized update (DECSET / DECRST 2026), byte-identical to
+/// crossterm's `BeginSynchronizedUpdate` / `EndSynchronizedUpdate`.
+const SYNC_UPDATE_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_UPDATE_END: &[u8] = b"\x1b[?2026l";
+
+/// Close a frame body written after `sink.defer(SYNC_UPDATE_BEGIN)`: the end
+/// marker follows only when the body wrote anything, so an unchanged frame
+/// costs no bytes (#513). The end is written even when the body failed part
+/// way, so the terminal does not wait out its synchronized-update timeout.
+fn finish_synchronized_body<T>(sink: &mut Sink, body: io::Result<T>) -> io::Result<T> {
+    if sink.settle_deferred() {
+        let end = sink.write_all(SYNC_UPDATE_END);
+        let value = body?;
+        end?;
+        return Ok(value);
+    }
+    body
 }
 
 /// Fullscreen crossterm terminal backend: owns raw mode + the alternate
@@ -258,7 +349,7 @@ impl Terminal {
         };
 
         Ok(Self {
-            stdout: Sink::Stdout(BufWriter::with_capacity(65536, raw)),
+            stdout: Sink::stdout(raw),
             current,
             previous,
             cursor_visible: false,
@@ -294,11 +385,41 @@ impl Terminal {
 
         // Synchronized output (BSU/ESU) is gated on the DECRQM ?2026 probe:
         // emit unless the terminal definitively reported the mode
-        // unrecognized. A silent / headless probe keeps emitting.
-        let sync_guard = self.synchronized_output;
-        if sync_guard {
-            queue!(self.stdout, BeginSynchronizedUpdate)?;
+        // unrecognized. A silent / headless probe keeps emitting. BSU waits
+        // for the frame's first byte, so an unchanged frame writes nothing.
+        if self.synchronized_output {
+            self.stdout.defer(SYNC_UPDATE_BEGIN);
         }
+        let body = self.flush_frame_body();
+        let cells_changed = finish_synchronized_body(&mut self.stdout, body)?;
+        flush_cursor(
+            &mut self.stdout,
+            &mut self.cursor_visible,
+            self.current.cursor_pos(),
+            0,
+            None,
+        )?;
+        let staged = self.effects.emit_meta(&mut self.stdout)?;
+
+        self.stdout.flush()?;
+        if let Some(staged) = staged {
+            self.effects.deliver_clipboard(&mut self.stdout, &staged);
+        }
+
+        self.last_flush_changed =
+            cells_changed || screen_extras_changed(&self.current, &self.previous);
+        std::mem::swap(&mut self.current, &mut self.previous);
+        if let Some(bg) = self.theme_bg {
+            self.current.reset_with_bg(bg);
+        } else {
+            self.current.reset();
+        }
+        Ok(())
+    }
+
+    /// Write what changed between the buffers: cells, Kitty images, raw
+    /// sequences and sprixels. Returns whether any cell was written.
+    fn flush_frame_body(&mut self) -> io::Result<bool> {
         // Issue #491: image passes run only once an image was placed.
         let graphics = graphics_passes();
         let redrawn_sprixel_rows = graphics.map_or_else(RedrawnRows::new, |passes| {
@@ -343,33 +464,7 @@ impl Terminal {
                 &redrawn_sprixel_rows,
             )?;
         }
-
-        if sync_guard {
-            queue!(self.stdout, EndSynchronizedUpdate)?;
-        }
-        flush_cursor(
-            &mut self.stdout,
-            &mut self.cursor_visible,
-            self.current.cursor_pos(),
-            0,
-            None,
-        )?;
-        let staged = self.effects.emit_meta(&mut self.stdout)?;
-
-        self.stdout.flush()?;
-        if let Some(staged) = staged {
-            self.effects.deliver_clipboard(&mut self.stdout, &staged);
-        }
-
-        self.last_flush_changed =
-            cells_changed || screen_extras_changed(&self.current, &self.previous);
-        std::mem::swap(&mut self.current, &mut self.previous);
-        if let Some(bg) = self.theme_bg {
-            self.current.reset_with_bg(bg);
-        } else {
-            self.current.reset();
-        }
-        Ok(())
+        Ok(cells_changed)
     }
 
     /// Apply run-loop configuration that depends on the startup probe:
@@ -437,7 +532,7 @@ impl Terminal {
         let area = Rect::new(0, 0, width, height);
         let (current, previous) = buffer_pair(area);
         Self {
-            stdout: Sink::Capture(Vec::new()),
+            stdout: Sink::capture(),
             current,
             previous,
             cursor_visible: false,
@@ -467,10 +562,9 @@ impl Terminal {
     ///
     /// Panics if this terminal is not a captured-sink (harness) terminal.
     pub(crate) fn take_sink_bytes(&mut self) -> Vec<u8> {
-        match &mut self.stdout {
-            Sink::Capture(v) => std::mem::take(v),
-            Sink::Stdout(_) => panic!("take_sink_bytes called on a non-capture Terminal"),
-        }
+        self.stdout
+            .take_capture()
+            .expect("take_sink_bytes called on a non-capture Terminal")
     }
 }
 
@@ -561,7 +655,7 @@ impl InlineTerminal {
             try_buffer_pair(actual)?
         };
         Ok(Self {
-            stdout: Sink::Stdout(BufWriter::with_capacity(65536, raw)),
+            stdout: Sink::stdout(raw),
             current,
             previous,
             cursor_visible: false,
@@ -623,12 +717,40 @@ impl InlineTerminal {
         }
 
         // Synchronized output (BSU/ESU) is gated on the DECRQM ?2026 probe;
-        // see `Terminal::flush`. Silent / headless keeps emitting.
-        let sync_guard = self.synchronized_output;
-        if sync_guard {
-            queue!(self.stdout, BeginSynchronizedUpdate)?;
+        // see `Terminal::flush`. Silent / headless keeps emitting, and BSU
+        // waits for the frame's first byte.
+        if self.synchronized_output {
+            self.stdout.defer(SYNC_UPDATE_BEGIN);
+        }
+        let body = self.flush_frame_body();
+        let cells_changed = finish_synchronized_body(&mut self.stdout, body)?;
+        let row_offset = self.start_row as u32;
+        let fallback_row = row_offset + self.height.saturating_sub(1);
+        flush_cursor(
+            &mut self.stdout,
+            &mut self.cursor_visible,
+            self.current.cursor_pos(),
+            row_offset,
+            Some(fallback_row),
+        )?;
+        let staged = self.effects.emit_meta(&mut self.stdout)?;
+
+        self.stdout.flush()?;
+        if let Some(staged) = staged {
+            self.effects.deliver_clipboard(&mut self.stdout, &staged);
         }
 
+        self.last_flush_changed =
+            cells_changed || screen_extras_changed(&self.current, &self.previous);
+        std::mem::swap(&mut self.current, &mut self.previous);
+        reset_current_buffer(&mut self.current, self.theme_bg);
+        Ok(())
+    }
+
+    /// Reserve the inline rows on the first frame, then write what changed
+    /// between the buffers: cells, Kitty images, raw sequences and
+    /// sprixels. Returns whether any cell was written.
+    fn flush_frame_body(&mut self) -> io::Result<bool> {
         if !self.reserved {
             queue!(self.stdout, cursor::MoveToColumn(0))?;
             for _ in 0..self.height {
@@ -690,30 +812,7 @@ impl InlineTerminal {
                 &redrawn_sprixel_rows,
             )?;
         }
-
-        if sync_guard {
-            queue!(self.stdout, EndSynchronizedUpdate)?;
-        }
-        let fallback_row = row_offset + self.height.saturating_sub(1);
-        flush_cursor(
-            &mut self.stdout,
-            &mut self.cursor_visible,
-            self.current.cursor_pos(),
-            row_offset,
-            Some(fallback_row),
-        )?;
-        let staged = self.effects.emit_meta(&mut self.stdout)?;
-
-        self.stdout.flush()?;
-        if let Some(staged) = staged {
-            self.effects.deliver_clipboard(&mut self.stdout, &staged);
-        }
-
-        self.last_flush_changed =
-            cells_changed || screen_extras_changed(&self.current, &self.previous);
-        std::mem::swap(&mut self.current, &mut self.previous);
-        reset_current_buffer(&mut self.current, self.theme_bg);
-        Ok(())
+        Ok(cells_changed)
     }
 
     /// Write permanent lines above the inline region and invalidate its diff.
@@ -828,7 +927,7 @@ impl InlineTerminal {
         let (current, previous) = buffer_pair(area);
         let start_row = anchor_row.min(viewport_rows.saturating_sub(sat_u16(height)));
         Self {
-            stdout: Sink::Capture(Vec::new()),
+            stdout: Sink::capture(),
             current,
             previous,
             cursor_visible: false,
@@ -865,10 +964,9 @@ impl InlineTerminal {
     }
 
     fn take_sink_bytes(&mut self) -> Vec<u8> {
-        match &mut self.stdout {
-            Sink::Capture(bytes) => std::mem::take(bytes),
-            Sink::Stdout(_) => unreachable!("test inline terminal always captures"),
-        }
+        self.stdout
+            .take_capture()
+            .expect("test inline terminal always captures")
     }
 }
 

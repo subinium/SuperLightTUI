@@ -1,10 +1,58 @@
 //! Animation primitives: tweens, springs, keyframes, sequences, and staggers.
 //!
-//! All animations are tick-based — call the `value()` method each frame with
-//! the current [`Context::tick`](crate::Context::tick) to advance. No timers
-//! or threads involved.
+//! Each animation runs on one of two timelines, chosen when it is built:
+//!
+//! - **Frames**: a duration in ticks (`Tween::new(0.0, 1.0, 30)`), sampled
+//!   with `value(ui.tick())`. It lasts a number of rendered frames, so its
+//!   wall-clock length follows the frame rate.
+//! - **Time**: a [`Duration`] (`Tween::over(0.0, 1.0, Duration::from_millis(500))`),
+//!   sampled with `value_at(ui.time())`. It runs on the frame clock
+//!   ([`Context::time`](crate::Context::time), the clock behind
+//!   [`Context::schedule`](crate::Context::schedule)) and lasts the same time
+//!   at any tick rate.
+//!
+//! Either way the value is computed when you sample it. No timers or threads
+//! are involved.
 
 use std::f64::consts::PI;
+use std::time::Duration;
+
+/// The timeline an animation was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timeline {
+    /// Durations and positions are rendered-frame ticks.
+    Ticks,
+    /// Durations and positions are frame-clock nanoseconds.
+    Time,
+}
+
+/// A frame-clock duration or instant as the nanosecond count the timeline
+/// arithmetic works in (saturating; `u64` nanoseconds span 584 years).
+fn time_units(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Catch an animation used on the other timeline than it was built for: a
+/// tick count read as nanoseconds (or the reverse) would finish at once or
+/// never.
+#[track_caller]
+fn debug_check_timeline(kind: &str, built: Timeline, used: Timeline) {
+    debug_assert!(
+        built == used,
+        "{kind} runs on {} but was used with {}: a tick-count animation takes \
+         `reset(tick)` / `value(tick)`, a Duration animation takes \
+         `reset_at(ui.time())` / `value_at(ui.time())`",
+        timeline_name(built),
+        timeline_name(used),
+    );
+}
+
+fn timeline_name(timeline: Timeline) -> &'static str {
+    match timeline {
+        Timeline::Ticks => "ticks",
+        Timeline::Time => "frame-clock time",
+    }
+}
 
 /// Linear interpolation between `a` and `b` at position `t` (0.0..=1.0).
 ///
@@ -98,10 +146,20 @@ pub fn ease_out_bounce(t: f64) -> f64 {
 
 /// Linear interpolation between two values over a duration, with optional easing.
 ///
-/// A `Tween` advances from `from` to `to` over `duration_ticks` render ticks.
-/// Call [`Tween::value`] each frame with the current tick to get the
-/// interpolated value. The tween is inactive until [`Tween::reset`] is called
-/// with a start tick.
+/// A `Tween` advances from `from` to `to` over its duration, counted either
+/// in rendered frames or in frame-clock time:
+///
+/// - [`Tween::new`] takes `duration_ticks`. Start it with
+///   [`reset(ui.tick())`](Tween::reset) and sample it with
+///   [`value(ui.tick())`](Tween::value). Its wall-clock length follows the
+///   frame rate.
+/// - [`Tween::over`] takes a [`Duration`]. Start it with
+///   [`reset_at(ui.time())`](Tween::reset_at) and sample it with
+///   [`value_at(ui.time())`](Tween::value_at). It takes the same time at any
+///   tick rate.
+///
+/// The tween starts at time zero; reset it with the current tick or time
+/// before reading values.
 ///
 /// # Example
 ///
@@ -119,8 +177,10 @@ pub fn ease_out_bounce(t: f64) -> f64 {
 pub struct Tween {
     from: f64,
     to: f64,
-    duration_ticks: u64,
-    start_tick: u64,
+    /// Ticks, or nanoseconds on the frame-clock timeline.
+    duration: u64,
+    start: u64,
+    timeline: Timeline,
     easing: fn(f64) -> f64,
     done: bool,
     on_complete: Option<Box<dyn FnMut()>>,
@@ -133,8 +193,9 @@ impl std::fmt::Debug for Tween {
         f.debug_struct("Tween")
             .field("from", &self.from)
             .field("to", &self.to)
-            .field("duration_ticks", &self.duration_ticks)
-            .field("start_tick", &self.start_tick)
+            .field("timeline", &self.timeline)
+            .field("duration", &self.duration)
+            .field("start", &self.start)
             .field("done", &self.done)
             .field("has_on_complete", &self.on_complete.is_some())
             .finish_non_exhaustive()
@@ -144,18 +205,49 @@ impl std::fmt::Debug for Tween {
 impl Tween {
     /// Create a new tween from `from` to `to` over `duration_ticks` ticks.
     ///
-    /// Uses linear easing by default. Call [`Tween::easing`] to change it.
-    /// The tween starts paused; call [`Tween::reset`] with the current tick
-    /// before reading values.
+    /// The duration counts rendered frames: sample it with
+    /// [`Tween::value`]`(ui.tick())`. Use [`Tween::over`] for a duration in
+    /// time. Uses linear easing by default. Call [`Tween::easing`] to change
+    /// it. Call [`Tween::reset`] with the current tick before reading values.
     pub fn new(from: f64, to: f64, duration_ticks: u64) -> Self {
         Self {
             from,
             to,
-            duration_ticks,
-            start_tick: 0,
+            duration: duration_ticks,
+            start: 0,
+            timeline: Timeline::Ticks,
             easing: ease_linear,
             done: false,
             on_complete: None,
+        }
+    }
+
+    /// Create a new tween from `from` to `to` over `duration` of frame-clock
+    /// time.
+    ///
+    /// Start it with [`Tween::reset_at`] and sample it with
+    /// [`Tween::value_at`], both given [`Context::time`](crate::Context::time).
+    /// It lasts `duration` whatever the tick rate, and frames that run late
+    /// do not stretch it. Sampling it with the tick methods panics in debug
+    /// builds.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::Tween;
+    ///
+    /// let mut fade = Tween::over(0.0, 1.0, Duration::from_millis(400));
+    /// fade.reset_at(Duration::from_secs(2));
+    /// assert_eq!(fade.value_at(Duration::from_millis(2_200)), 0.5);
+    /// assert_eq!(fade.value_at(Duration::from_millis(2_400)), 1.0);
+    /// assert!(fade.is_done());
+    /// ```
+    pub fn over(from: f64, to: f64, duration: Duration) -> Self {
+        Self {
+            duration: time_units(duration),
+            timeline: Timeline::Time,
+            ..Self::new(from, to, 0)
         }
     }
 
@@ -176,14 +268,32 @@ impl Tween {
 
     /// Return the interpolated value at the given `tick`.
     ///
-    /// Returns `to` immediately if the tween has finished or `duration_ticks`
-    /// is zero. Marks the tween as done once `tick >= start_tick + duration_ticks`.
+    /// For a tween built with [`Tween::new`]. Returns `to` immediately if the
+    /// tween has finished or `duration_ticks` is zero. Marks the tween as done
+    /// once `tick >= start_tick + duration_ticks`.
+    #[track_caller]
     pub fn value(&mut self, tick: u64) -> f64 {
+        debug_check_timeline("Tween", self.timeline, Timeline::Ticks);
+        self.sample(tick)
+    }
+
+    /// Return the interpolated value at frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// For a tween built with [`Tween::over`]. Returns `to` once `duration`
+    /// has passed since [`Tween::reset_at`], and marks the tween as done.
+    #[track_caller]
+    pub fn value_at(&mut self, time: Duration) -> f64 {
+        debug_check_timeline("Tween", self.timeline, Timeline::Time);
+        self.sample(time_units(time))
+    }
+
+    fn sample(&mut self, position: u64) -> f64 {
         if self.done {
             return self.to;
         }
 
-        if self.duration_ticks == 0 {
+        if self.duration == 0 {
             self.done = true;
             if let Some(cb) = &mut self.on_complete {
                 cb();
@@ -191,8 +301,8 @@ impl Tween {
             return self.to;
         }
 
-        let elapsed = tick.wrapping_sub(self.start_tick);
-        if elapsed >= self.duration_ticks {
+        let elapsed = position.wrapping_sub(self.start);
+        if elapsed >= self.duration {
             self.done = true;
             if let Some(cb) = &mut self.on_complete {
                 cb();
@@ -201,7 +311,7 @@ impl Tween {
         }
 
         request_animation_frame();
-        let progress = elapsed as f64 / self.duration_ticks as f64;
+        let progress = elapsed as f64 / self.duration as f64;
         let eased = (self.easing)(clamp01(progress));
         lerp(self.from, self.to, eased)
     }
@@ -212,8 +322,23 @@ impl Tween {
     }
 
     /// Restart the tween, treating `tick` as the new start time.
+    ///
+    /// For a tween built with [`Tween::new`].
+    #[track_caller]
     pub fn reset(&mut self, tick: u64) {
-        self.start_tick = tick;
+        debug_check_timeline("Tween", self.timeline, Timeline::Ticks);
+        self.start = tick;
+        self.done = false;
+    }
+
+    /// Restart the tween, treating frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)) as the new start time.
+    ///
+    /// For a tween built with [`Tween::over`].
+    #[track_caller]
+    pub fn reset_at(&mut self, time: Duration) {
+        debug_check_timeline("Tween", self.timeline, Timeline::Time);
+        self.start = time_units(time);
         self.done = false;
     }
 }
@@ -288,11 +413,13 @@ struct KeyframeStop {
     value: f64,
 }
 
-/// Multi-stop keyframe animation over a fixed tick duration.
+/// Multi-stop keyframe animation over a fixed duration.
 ///
 /// `Keyframes` is similar to CSS `@keyframes`: define multiple stops in the
 /// normalized `[0.0, 1.0]` timeline, then sample the value with
-/// [`Keyframes::value`] using the current render tick.
+/// [`Keyframes::value`] using the current render tick. Build it with
+/// [`Keyframes::over`] and sample it with [`Keyframes::value_at`] instead to
+/// run it on frame-clock time ([`Tween`] explains the two timelines).
 ///
 /// Stops are sorted by position when sampled. Each segment between adjacent
 /// stops can use its own easing function.
@@ -315,8 +442,10 @@ struct KeyframeStop {
 /// ```
 #[must_use = "builder methods return a new value; bind or pass it"]
 pub struct Keyframes {
-    duration_ticks: u64,
-    start_tick: u64,
+    /// Ticks, or nanoseconds on the frame-clock timeline.
+    duration: u64,
+    start: u64,
+    timeline: Timeline,
     stops: Vec<KeyframeStop>,
     default_easing: fn(f64) -> f64,
     segment_easing: Vec<fn(f64) -> f64>,
@@ -329,8 +458,9 @@ pub struct Keyframes {
 impl std::fmt::Debug for Keyframes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Keyframes")
-            .field("duration_ticks", &self.duration_ticks)
-            .field("start_tick", &self.start_tick)
+            .field("timeline", &self.timeline)
+            .field("duration", &self.duration)
+            .field("start", &self.start)
             .field("stops", &self.stops.len())
             .field("loop_mode", &self.loop_mode)
             .field("done", &self.done)
@@ -342,13 +472,15 @@ impl std::fmt::Debug for Keyframes {
 impl Keyframes {
     /// Create a new keyframe animation with total `duration_ticks`.
     ///
-    /// Uses linear easing by default and [`LoopMode::Once`]. Add stops with
-    /// [`Keyframes::stop`], optionally configure easing, then call
-    /// [`Keyframes::reset`] before sampling.
+    /// The duration counts rendered frames; use [`Keyframes::over`] for a
+    /// duration in time. Uses linear easing by default and
+    /// [`LoopMode::Once`]. Add stops with [`Keyframes::stop`], optionally
+    /// configure easing, then call [`Keyframes::reset`] before sampling.
     pub fn new(duration_ticks: u64) -> Self {
         Self {
-            duration_ticks,
-            start_tick: 0,
+            duration: duration_ticks,
+            start: 0,
+            timeline: Timeline::Ticks,
             stops: Vec::new(),
             default_easing: ease_linear,
             segment_easing: Vec::new(),
@@ -356,6 +488,36 @@ impl Keyframes {
             done: false,
             completion_fired: false,
             on_complete: None,
+        }
+    }
+
+    /// Create a new keyframe animation lasting `duration` of frame-clock time.
+    ///
+    /// Start it with [`Keyframes::reset_at`] and sample it with
+    /// [`Keyframes::value_at`], both given
+    /// [`Context::time`](crate::Context::time). One pass lasts `duration`
+    /// whatever the tick rate.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::anim::{Keyframes, LoopMode};
+    ///
+    /// let mut pulse = Keyframes::over(Duration::from_secs(1))
+    ///     .stop(0.0, 0.0)
+    ///     .stop(0.5, 10.0)
+    ///     .stop(1.0, 0.0)
+    ///     .loop_mode(LoopMode::Repeat);
+    /// pulse.reset_at(Duration::ZERO);
+    /// assert_eq!(pulse.value_at(Duration::from_millis(500)), 10.0);
+    /// assert_eq!(pulse.value_at(Duration::from_millis(1_250)), 5.0);
+    /// ```
+    pub fn over(duration: Duration) -> Self {
+        Self {
+            duration: time_units(duration),
+            timeline: Timeline::Time,
+            ..Self::new(0)
         }
     }
 
@@ -418,7 +580,25 @@ impl Keyframes {
     }
 
     /// Return the interpolated keyframe value at `tick`.
+    ///
+    /// For keyframes built with [`Keyframes::new`].
+    #[track_caller]
     pub fn value(&mut self, tick: u64) -> f64 {
+        debug_check_timeline("Keyframes", self.timeline, Timeline::Ticks);
+        self.sample(tick)
+    }
+
+    /// Return the interpolated keyframe value at frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// For keyframes built with [`Keyframes::over`].
+    #[track_caller]
+    pub fn value_at(&mut self, time: Duration) -> f64 {
+        debug_check_timeline("Keyframes", self.timeline, Timeline::Time);
+        self.sample(time_units(time))
+    }
+
+    fn sample(&mut self, position: u64) -> f64 {
         if self.stops.is_empty() {
             self.complete_once();
             return 0.0;
@@ -432,9 +612,9 @@ impl Keyframes {
 
         let end_value = stops.last().map_or(0.0, |s| s.value);
         let loop_tick = match map_loop_tick(
-            tick,
-            self.start_tick,
-            self.duration_ticks,
+            position,
+            self.start,
+            self.duration,
             self.loop_mode,
             &mut self.done,
         ) {
@@ -448,10 +628,10 @@ impl Keyframes {
             }
         };
 
-        if self.duration_ticks == 0 {
+        if self.duration == 0 {
             return stops.last().map_or(0.0, |s| s.value);
         }
-        let progress = loop_tick as f64 / self.duration_ticks as f64;
+        let progress = loop_tick as f64 / self.duration as f64;
 
         if progress <= stops[0].position {
             return stops[0].value;
@@ -488,8 +668,26 @@ impl Keyframes {
     }
 
     /// Restart the keyframe animation from `tick`.
+    ///
+    /// For keyframes built with [`Keyframes::new`].
+    #[track_caller]
     pub fn reset(&mut self, tick: u64) {
-        self.start_tick = tick;
+        debug_check_timeline("Keyframes", self.timeline, Timeline::Ticks);
+        self.restart(tick);
+    }
+
+    /// Restart the keyframe animation from frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// For keyframes built with [`Keyframes::over`].
+    #[track_caller]
+    pub fn reset_at(&mut self, time: Duration) {
+        debug_check_timeline("Keyframes", self.timeline, Timeline::Time);
+        self.restart(time_units(time));
+    }
+
+    fn restart(&mut self, position: u64) {
+        self.start = position;
         self.done = false;
         self.completion_fired = false;
     }
@@ -509,14 +707,18 @@ impl Keyframes {
 struct SequenceSegment {
     from: f64,
     to: f64,
-    duration_ticks: u64,
+    /// Ticks, or nanoseconds on the frame-clock timeline.
+    duration: u64,
     easing: fn(f64) -> f64,
 }
 
 /// Sequential timeline that chains multiple animation segments.
 ///
 /// Use [`Sequence::then`] to append segments. Sampling automatically advances
-/// through each segment as ticks increase.
+/// through each segment as ticks increase. Append segments with
+/// [`Sequence::then_over`] and sample with [`Sequence::value_at`] instead to
+/// run the sequence on frame-clock time ([`Tween`] explains the two
+/// timelines); one sequence uses one of the two.
 ///
 /// # Example
 ///
@@ -535,8 +737,10 @@ struct SequenceSegment {
 pub struct Sequence {
     segments: Vec<SequenceSegment>,
     total_duration: u64,
+    /// Set by the first segment; `None` while the sequence is empty.
+    timeline: Option<Timeline>,
     loop_mode: LoopMode,
-    start_tick: u64,
+    start: u64,
     done: bool,
     completion_fired: bool,
     on_complete: Option<Box<dyn FnMut()>>,
@@ -546,9 +750,10 @@ impl std::fmt::Debug for Sequence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sequence")
             .field("segments", &self.segments.len())
+            .field("timeline", &self.timeline)
             .field("total_duration", &self.total_duration)
             .field("loop_mode", &self.loop_mode)
-            .field("start_tick", &self.start_tick)
+            .field("start", &self.start)
             .field("done", &self.done)
             .field("has_on_complete", &self.on_complete.is_some())
             .finish_non_exhaustive()
@@ -570,8 +775,9 @@ impl Sequence {
         Self {
             segments: Vec::new(),
             total_duration: 0,
+            timeline: None,
             loop_mode: LoopMode::Once,
-            start_tick: 0,
+            start: 0,
             done: false,
             completion_fired: false,
             on_complete: None,
@@ -579,12 +785,56 @@ impl Sequence {
     }
 
     /// Append a segment from `from` to `to` over `duration_ticks` ticks.
-    pub fn then(mut self, from: f64, to: f64, duration_ticks: u64, easing: fn(f64) -> f64) -> Self {
-        self.total_duration = self.total_duration.saturating_add(duration_ticks);
+    ///
+    /// The duration counts rendered frames; sample the sequence with
+    /// [`Sequence::value`]. Mixing it with [`Sequence::then_over`] in one
+    /// sequence panics in debug builds.
+    #[track_caller]
+    pub fn then(self, from: f64, to: f64, duration_ticks: u64, easing: fn(f64) -> f64) -> Self {
+        self.push_segment(Timeline::Ticks, from, to, duration_ticks, easing)
+    }
+
+    /// Append a segment from `from` to `to` lasting `duration` of frame-clock
+    /// time.
+    ///
+    /// Sample the sequence with [`Sequence::value_at`] given
+    /// [`Context::time`](crate::Context::time). Mixing it with
+    /// [`Sequence::then`] in one sequence panics in debug builds.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::anim::{ease_linear, Sequence};
+    ///
+    /// let mut slide = Sequence::new()
+    ///     .then_over(0.0, 10.0, Duration::from_millis(200), ease_linear)
+    ///     .then_over(10.0, 0.0, Duration::from_millis(100), ease_linear);
+    /// slide.reset_at(Duration::ZERO);
+    /// assert_eq!(slide.value_at(Duration::from_millis(100)), 5.0);
+    /// assert_eq!(slide.value_at(Duration::from_millis(250)), 5.0);
+    /// ```
+    #[track_caller]
+    pub fn then_over(self, from: f64, to: f64, duration: Duration, easing: fn(f64) -> f64) -> Self {
+        self.push_segment(Timeline::Time, from, to, time_units(duration), easing)
+    }
+
+    #[track_caller]
+    fn push_segment(
+        mut self,
+        timeline: Timeline,
+        from: f64,
+        to: f64,
+        duration: u64,
+        easing: fn(f64) -> f64,
+    ) -> Self {
+        let built = *self.timeline.get_or_insert(timeline);
+        debug_check_timeline("Sequence", built, timeline);
+        self.total_duration = self.total_duration.saturating_add(duration);
         self.segments.push(SequenceSegment {
             from,
             to,
-            duration_ticks,
+            duration,
             easing,
         });
         self
@@ -603,7 +853,32 @@ impl Sequence {
     }
 
     /// Return the sequence value at `tick`.
+    ///
+    /// For a sequence built with [`Sequence::then`].
+    #[track_caller]
     pub fn value(&mut self, tick: u64) -> f64 {
+        self.check_timeline(Timeline::Ticks);
+        self.sample(tick)
+    }
+
+    /// Return the sequence value at frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// For a sequence built with [`Sequence::then_over`].
+    #[track_caller]
+    pub fn value_at(&mut self, time: Duration) -> f64 {
+        self.check_timeline(Timeline::Time);
+        self.sample(time_units(time))
+    }
+
+    #[track_caller]
+    fn check_timeline(&self, sampled: Timeline) {
+        if let Some(built) = self.timeline {
+            debug_check_timeline("Sequence", built, sampled);
+        }
+    }
+
+    fn sample(&mut self, position: u64) -> f64 {
         if self.segments.is_empty() {
             self.complete_once();
             return 0.0;
@@ -612,8 +887,8 @@ impl Sequence {
         let end_value = self.segments.last().map_or(0.0, |s| s.to);
 
         let loop_tick = match map_loop_tick(
-            tick,
-            self.start_tick,
+            position,
+            self.start,
             self.total_duration,
             self.loop_mode,
             &mut self.done,
@@ -630,15 +905,15 @@ impl Sequence {
 
         let mut remaining = loop_tick;
         for segment in &self.segments {
-            if segment.duration_ticks == 0 {
+            if segment.duration == 0 {
                 continue;
             }
-            if remaining < segment.duration_ticks {
-                let progress = remaining as f64 / segment.duration_ticks as f64;
+            if remaining < segment.duration {
+                let progress = remaining as f64 / segment.duration as f64;
                 let eased = (segment.easing)(clamp01(progress));
                 return lerp(segment.from, segment.to, eased);
             }
-            remaining -= segment.duration_ticks;
+            remaining -= segment.duration;
         }
 
         end_value
@@ -650,8 +925,26 @@ impl Sequence {
     }
 
     /// Restart the sequence, treating `tick` as the new start time.
+    ///
+    /// For a sequence built with [`Sequence::then`].
+    #[track_caller]
     pub fn reset(&mut self, tick: u64) {
-        self.start_tick = tick;
+        self.check_timeline(Timeline::Ticks);
+        self.restart(tick);
+    }
+
+    /// Restart the sequence, treating frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)) as the new start time.
+    ///
+    /// For a sequence built with [`Sequence::then_over`].
+    #[track_caller]
+    pub fn reset_at(&mut self, time: Duration) {
+        self.check_timeline(Timeline::Time);
+        self.restart(time_units(time));
+    }
+
+    fn restart(&mut self, position: u64) {
+        self.start = position;
         self.done = false;
         self.completion_fired = false;
     }
@@ -670,7 +963,10 @@ impl Sequence {
 /// Parallel staggered animation where each item starts after a fixed delay.
 ///
 /// `Stagger` applies one tween configuration to many items. The start tick for
-/// each item is `start_tick + delay_ticks * item_index`.
+/// each item is `start_tick + delay_ticks * item_index`. Build it with
+/// [`Stagger::over`] and [`Stagger::delay_for`] and sample it with
+/// [`Stagger::value_at`] instead to run it on frame-clock time ([`Tween`]
+/// explains the two timelines).
 ///
 /// By default the animation plays once ([`LoopMode::Once`]). Use
 /// [`Stagger::loop_mode`] to repeat or ping-pong. The total cycle length
@@ -694,9 +990,12 @@ impl Sequence {
 pub struct Stagger {
     from: f64,
     to: f64,
-    duration_ticks: u64,
-    start_tick: u64,
-    delay_ticks: u64,
+    /// Ticks, or nanoseconds on the frame-clock timeline (also `start` and
+    /// `delay`).
+    duration: u64,
+    start: u64,
+    delay: u64,
+    timeline: Timeline,
     easing: fn(f64) -> f64,
     loop_mode: LoopMode,
     item_count: usize,
@@ -710,9 +1009,10 @@ impl std::fmt::Debug for Stagger {
         f.debug_struct("Stagger")
             .field("from", &self.from)
             .field("to", &self.to)
-            .field("duration_ticks", &self.duration_ticks)
-            .field("start_tick", &self.start_tick)
-            .field("delay_ticks", &self.delay_ticks)
+            .field("timeline", &self.timeline)
+            .field("duration", &self.duration)
+            .field("start", &self.start)
+            .field("delay", &self.delay)
             .field("loop_mode", &self.loop_mode)
             .field("item_count", &self.item_count)
             .field("done", &self.done)
@@ -724,20 +1024,53 @@ impl std::fmt::Debug for Stagger {
 impl Stagger {
     /// Create a new stagger animation template.
     ///
-    /// Uses linear easing, zero delay, and [`LoopMode::Once`] by default.
+    /// Each item's tween lasts `duration_ticks` rendered frames; use
+    /// [`Stagger::over`] for a duration in time. Uses linear easing, zero
+    /// delay, and [`LoopMode::Once`] by default.
     pub fn new(from: f64, to: f64, duration_ticks: u64) -> Self {
         Self {
             from,
             to,
-            duration_ticks,
-            start_tick: 0,
-            delay_ticks: 0,
+            duration: duration_ticks,
+            start: 0,
+            delay: 0,
+            timeline: Timeline::Ticks,
             easing: ease_linear,
             loop_mode: LoopMode::Once,
             item_count: 0,
             done: false,
             completion_fired: false,
             on_complete: None,
+        }
+    }
+
+    /// Create a new stagger animation template whose items each tween over
+    /// `duration` of frame-clock time.
+    ///
+    /// Set the gap between item starts with [`Stagger::delay_for`], start it
+    /// with [`Stagger::reset_at`] and sample it with [`Stagger::value_at`],
+    /// all given [`Context::time`](crate::Context::time).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::Stagger;
+    ///
+    /// let mut rows = Stagger::over(0.0, 1.0, Duration::from_millis(200))
+    ///     .delay_for(Duration::from_millis(50));
+    /// rows.reset_at(Duration::ZERO);
+    /// let now = Duration::from_millis(150);
+    /// assert_eq!(rows.value_at(now, 0), 0.75);
+    /// assert_eq!(rows.value_at(now, 2), 0.25);
+    /// assert!(!rows.is_all_done_at(now, 3));
+    /// assert!(rows.is_all_done_at(Duration::from_millis(300), 3));
+    /// ```
+    pub fn over(from: f64, to: f64, duration: Duration) -> Self {
+        Self {
+            duration: time_units(duration),
+            timeline: Timeline::Time,
+            ..Self::new(from, to, 0)
         }
     }
 
@@ -748,8 +1081,22 @@ impl Stagger {
     }
 
     /// Set delay in ticks between consecutive item starts.
+    ///
+    /// For a stagger built with [`Stagger::new`].
+    #[track_caller]
     pub fn delay(mut self, ticks: u64) -> Self {
-        self.delay_ticks = ticks;
+        debug_check_timeline("Stagger", self.timeline, Timeline::Ticks);
+        self.delay = ticks;
+        self
+    }
+
+    /// Set the frame-clock time between consecutive item starts.
+    ///
+    /// For a stagger built with [`Stagger::over`].
+    #[track_caller]
+    pub fn delay_for(mut self, delay: Duration) -> Self {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Time);
+        self.delay = time_units(delay);
         self
     }
 
@@ -777,7 +1124,25 @@ impl Stagger {
     }
 
     /// Return the value for `item_index` at `tick`.
+    ///
+    /// For a stagger built with [`Stagger::new`].
+    #[track_caller]
     pub fn value(&mut self, tick: u64, item_index: usize) -> f64 {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Ticks);
+        self.sample(tick, item_index)
+    }
+
+    /// Return the value for `item_index` at frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// For a stagger built with [`Stagger::over`].
+    #[track_caller]
+    pub fn value_at(&mut self, time: Duration, item_index: usize) -> f64 {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Time);
+        self.sample(time_units(time), item_index)
+    }
+
+    fn sample(&mut self, tick: u64, item_index: usize) -> f64 {
         if item_index >= self.item_count {
             self.item_count = item_index + 1;
         }
@@ -787,7 +1152,7 @@ impl Stagger {
         let effective_tick = if self.loop_mode == LoopMode::Once {
             tick
         } else {
-            let elapsed = tick.wrapping_sub(self.start_tick);
+            let elapsed = tick.wrapping_sub(self.start);
             let mapped = match self.loop_mode {
                 LoopMode::Repeat => {
                     if total_cycle == 0 {
@@ -811,11 +1176,11 @@ impl Stagger {
                 }
                 LoopMode::Once => unreachable!(),
             };
-            self.start_tick.wrapping_add(mapped)
+            self.start.wrapping_add(mapped)
         };
 
-        let delay = self.delay_ticks.wrapping_mul(item_index as u64);
-        let item_start = self.start_tick.wrapping_add(delay);
+        let delay = self.delay.wrapping_mul(item_index as u64);
+        let item_start = self.start.wrapping_add(delay);
 
         if effective_tick < item_start {
             self.done = false;
@@ -823,14 +1188,14 @@ impl Stagger {
             return self.from;
         }
 
-        if self.duration_ticks == 0 {
+        if self.duration == 0 {
             self.done = true;
             self.complete_once();
             return self.to;
         }
 
         let elapsed = effective_tick - item_start;
-        if elapsed >= self.duration_ticks {
+        if elapsed >= self.duration {
             self.done = true;
             self.complete_once();
             return self.to;
@@ -838,16 +1203,16 @@ impl Stagger {
 
         self.done = false;
         request_animation_frame();
-        let progress = elapsed as f64 / self.duration_ticks as f64;
+        let progress = elapsed as f64 / self.duration as f64;
         let eased = (self.easing)(clamp01(progress));
         lerp(self.from, self.to, eased)
     }
 
     fn total_cycle_ticks(&self) -> u64 {
         let max_delay = self
-            .delay_ticks
+            .delay
             .wrapping_mul(self.item_count.saturating_sub(1) as u64);
-        self.duration_ticks.saturating_add(max_delay)
+        self.duration.saturating_add(max_delay)
     }
 
     /// Returns `true` if the **last-sampled** item reached its end value.
@@ -877,20 +1242,53 @@ impl Stagger {
     /// assert!(stagger.is_all_done(60, 10));
     /// assert!(!stagger.is_all_done(40, 10));
     /// ```
+    #[track_caller]
     pub fn is_all_done(&self, tick: u64, item_count: usize) -> bool {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Ticks);
+        self.all_done(tick, item_count)
+    }
+
+    /// [`Stagger::is_all_done`] at frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)), for a stagger built with
+    /// [`Stagger::over`].
+    #[track_caller]
+    pub fn is_all_done_at(&self, time: Duration, item_count: usize) -> bool {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Time);
+        self.all_done(time_units(time), item_count)
+    }
+
+    fn all_done(&self, position: u64, item_count: usize) -> bool {
         if item_count == 0 {
             return true;
         }
-        let last_start = self.start_tick.saturating_add(
-            self.delay_ticks
+        let last_start = self.start.saturating_add(
+            self.delay
                 .saturating_mul(item_count.saturating_sub(1) as u64),
         );
-        tick >= last_start.saturating_add(self.duration_ticks)
+        position >= last_start.saturating_add(self.duration)
     }
 
     /// Restart stagger timing, treating `tick` as the base start time.
+    ///
+    /// For a stagger built with [`Stagger::new`].
+    #[track_caller]
     pub fn reset(&mut self, tick: u64) {
-        self.start_tick = tick;
+        debug_check_timeline("Stagger", self.timeline, Timeline::Ticks);
+        self.restart(tick);
+    }
+
+    /// Restart stagger timing, treating frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)) as the base start time.
+    ///
+    /// For a stagger built with [`Stagger::over`].
+    #[track_caller]
+    pub fn reset_at(&mut self, time: Duration) {
+        debug_check_timeline("Stagger", self.timeline, Timeline::Time);
+        self.restart(time_units(time));
+    }
+
+    fn restart(&mut self, position: u64) {
+        self.start = position;
         self.done = false;
         self.completion_fired = false;
     }
@@ -954,6 +1352,12 @@ fn map_loop_tick(
 /// the goal, then call [`Spring::tick`] once per frame to advance the
 /// simulation. Read the current position with [`Spring::value`].
 ///
+/// Each [`Spring::tick`] is one simulation step, so the spring moves faster
+/// at a higher frame rate. Call [`Spring::tick_at`] with
+/// [`Context::time`](crate::Context::time) instead to step it by frame-clock
+/// time: one step per 16 ms (the default tick rate), so it moves the same
+/// at any tick rate.
+///
 /// Tune behavior with `stiffness` (how fast it accelerates toward the target)
 /// and `damping` (velocity multiplier per tick). `damping` must be strictly in
 /// `(0.0, 1.0)` — this is **not** the ODE damping ratio ζ. Values `>= 1.0`
@@ -987,8 +1391,19 @@ pub struct Spring {
     stiffness: f64,
     damping: f64,
     settled: bool,
+    /// Frame-clock time [`Spring::tick_at`] has simulated up to; `None`
+    /// until it is first called and after a target change at rest.
+    simulated_to: Option<Duration>,
     on_settle: Option<Box<dyn FnMut()>>,
 }
+
+/// Frame-clock time one simulation step stands for in [`Spring::tick_at`]:
+/// the default tick rate, so both forms move alike at 60 Hz.
+const SPRING_STEP: Duration = Duration::from_millis(16);
+
+/// Most steps one [`Spring::tick_at`] call simulates. A longer gap (16 s)
+/// puts the spring at rest on its target instead of looping.
+const SPRING_MAX_STEPS: u128 = 1_000;
 
 impl std::fmt::Debug for Spring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1022,6 +1437,7 @@ impl Spring {
             stiffness,
             damping,
             settled: true,
+            simulated_to: None,
             on_settle: None,
         }
     }
@@ -1041,6 +1457,11 @@ impl Spring {
         if self.target == target {
             return;
         }
+        if self.settled {
+            // A spring at rest starts moving on the next `tick_at`, not
+            // as if it had been chasing the new target since it settled.
+            self.simulated_to = None;
+        }
         self.target = target;
         self.settled = self.is_settled();
     }
@@ -1049,11 +1470,71 @@ impl Spring {
     ///
     /// Call this once per frame before reading [`Spring::value`].
     pub fn tick(&mut self) {
+        self.step();
+        self.finish_steps();
+    }
+
+    /// Advance the spring simulation to frame-clock `time`
+    /// ([`Context::time`](crate::Context::time)).
+    ///
+    /// Runs one simulation step per 16 ms since the previous call (the first
+    /// call, and the first after [`Spring::set_target`] moves a spring at
+    /// rest, runs one step), so the motion takes the same time at any tick
+    /// rate. Call it once per frame instead of [`Spring::tick`]. A gap of
+    /// more than 16 s puts the spring at rest on its target.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use slt::Spring;
+    ///
+    /// let mut spring = Spring::new(0.0, 0.2, 0.85);
+    /// spring.set_target(100.0);
+    /// // Two seconds in frames of 100 ms: 125 steps of 16 ms, as many as
+    /// // 125 frames at the default tick rate would run.
+    /// for frame in 0..=20 {
+    ///     spring.tick_at(Duration::from_millis(100 * frame));
+    /// }
+    /// assert!(spring.is_settled());
+    /// ```
+    pub fn tick_at(&mut self, time: Duration) {
+        let steps = match self.simulated_to {
+            None => {
+                self.simulated_to = Some(time);
+                1
+            }
+            Some(simulated_to) => {
+                let steps = time.saturating_sub(simulated_to).as_nanos() / SPRING_STEP.as_nanos();
+                // `steps` whole steps of time are simulated; the remainder
+                // carries into the next call.
+                self.simulated_to = Some(if steps > SPRING_MAX_STEPS {
+                    time
+                } else {
+                    simulated_to + SPRING_STEP * steps as u32
+                });
+                steps
+            }
+        };
+        if steps > SPRING_MAX_STEPS {
+            self.value = self.target;
+            self.velocity = 0.0;
+        } else {
+            for _ in 0..steps {
+                self.step();
+            }
+        }
+        self.finish_steps();
+    }
+
+    fn step(&mut self) {
         let displacement = self.target - self.value;
         let spring_force = displacement * self.stiffness;
         self.velocity = (self.velocity + spring_force) * self.damping;
         self.value += self.velocity;
+    }
 
+    fn finish_steps(&mut self) {
         let is_settled = self.is_settled();
         if !is_settled {
             request_animation_frame();
@@ -1532,6 +2013,172 @@ mod tests {
             .stop(0.0, 0.0)
             .stop(1.0, 100.0)
             .segment_easing(5, ease_linear);
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    /// Issue #508: a `Duration` tween ends at the same time whatever the
+    /// spacing of the samples.
+    #[test]
+    fn tween_over_ends_at_its_duration_at_any_sample_rate() {
+        for step in [16, 50, 100] {
+            let mut tween = Tween::over(0.0, 1.0, ms(300));
+            tween.reset_at(ms(1_000));
+            let mut time = 1_000;
+            while !tween.is_done() {
+                assert!(tween.value_at(ms(time)) < 1.0);
+                time += step;
+                let _ = tween.value_at(ms(time));
+            }
+            assert!(time >= 1_300 && time < 1_300 + step, "step {step}: {time}");
+        }
+        let mut tween = Tween::over(10.0, 20.0, ms(200));
+        tween.reset_at(Duration::ZERO);
+        assert_eq!(tween.value_at(ms(50)), 12.5);
+        tween.reset_at(ms(500));
+        assert!(!tween.is_done());
+        assert_eq!(tween.value_at(ms(600)), 15.0);
+    }
+
+    #[test]
+    fn duration_forms_sample_like_their_tick_forms() {
+        let mut ticks = Keyframes::new(100)
+            .stop(0.0, 0.0)
+            .stop(0.3, 100.0)
+            .stop(1.0, 30.0)
+            .loop_mode(LoopMode::PingPong);
+        let mut time = Keyframes::over(ms(1_000))
+            .stop(0.0, 0.0)
+            .stop(0.3, 100.0)
+            .stop(1.0, 30.0)
+            .loop_mode(LoopMode::PingPong);
+        ticks.reset(5);
+        time.reset_at(ms(50));
+        for tick in [5, 20, 35, 70, 105, 140, 230] {
+            assert_eq!(
+                ticks.value(tick),
+                time.value_at(ms(tick * 10)),
+                "tick {tick}"
+            );
+        }
+
+        let mut ticks =
+            Sequence::new()
+                .then(0.0, 10.0, 10, ease_out_quad)
+                .then(10.0, 4.0, 20, ease_linear);
+        let mut time = Sequence::new()
+            .then_over(0.0, 10.0, ms(100), ease_out_quad)
+            .then_over(10.0, 4.0, ms(200), ease_linear);
+        ticks.reset(0);
+        time.reset_at(Duration::ZERO);
+        for tick in [0, 3, 10, 17, 29, 30, 45] {
+            assert_eq!(
+                ticks.value(tick),
+                time.value_at(ms(tick * 10)),
+                "tick {tick}"
+            );
+        }
+        assert!(ticks.is_done() && time.is_done());
+
+        let mut ticks = Stagger::new(0.0, 1.0, 20).delay(5).items(4);
+        let mut time = Stagger::over(0.0, 1.0, ms(200)).delay_for(ms(50)).items(4);
+        ticks.reset(10);
+        time.reset_at(ms(100));
+        for tick in [10, 18, 25, 33, 41, 60] {
+            for item in 0..4 {
+                assert_eq!(
+                    ticks.value(tick, item),
+                    time.value_at(ms(tick * 10), item),
+                    "tick {tick} item {item}"
+                );
+            }
+            assert_eq!(
+                ticks.is_all_done(tick, 4),
+                time.is_all_done_at(ms(tick * 10), 4)
+            );
+        }
+    }
+
+    /// One `tick_at` step per 16 ms: the same path as `tick` at 60 Hz,
+    /// whether the frames come every 16 ms or every 160 ms.
+    #[test]
+    fn spring_tick_at_steps_by_time_not_by_call() {
+        let mut ticked = Spring::new(0.0, 0.2, 0.85);
+        ticked.set_target(100.0);
+        for _ in 0..=100 {
+            ticked.tick();
+        }
+        for frame_ms in [16, 80, 160] {
+            let mut timed = Spring::new(0.0, 0.2, 0.85);
+            timed.set_target(100.0);
+            let mut time = 0;
+            while time <= 1_600 {
+                timed.tick_at(ms(time));
+                time += frame_ms;
+            }
+            assert_eq!(timed.value(), ticked.value(), "frames of {frame_ms} ms");
+        }
+
+        // A frame shorter than a step carries its time to the next one.
+        let mut timed = Spring::new(0.0, 0.2, 0.85);
+        timed.set_target(100.0);
+        for time in (0..=1_600).step_by(8) {
+            timed.tick_at(ms(time));
+        }
+        assert_eq!(timed.value(), ticked.value());
+    }
+
+    #[test]
+    fn spring_tick_at_restarts_from_rest_and_settles_after_a_long_gap() {
+        let mut spring = Spring::new(0.0, 0.2, 0.85);
+        spring.tick_at(Duration::ZERO);
+        // At rest for a minute without being ticked, then a new target: it
+        // starts moving, it does not jump to where a minute of motion ends.
+        spring.set_target(100.0);
+        spring.tick_at(ms(60_000));
+        let mut one_step = Spring::new(0.0, 0.2, 0.85);
+        one_step.set_target(100.0);
+        one_step.tick();
+        assert_eq!(spring.value(), one_step.value());
+
+        // Hidden mid-motion for longer than 16 s: it is at rest on arrival.
+        let settled = Rc::new(Cell::new(0));
+        let mut spring = Spring::new(0.0, 0.2, 0.85).on_settle({
+            let settled = Rc::clone(&settled);
+            move || settled.set(settled.get() + 1)
+        });
+        spring.set_target(100.0);
+        spring.tick_at(Duration::ZERO);
+        spring.tick_at(ms(20_000));
+        assert_eq!(spring.value(), 100.0);
+        assert!(spring.is_settled());
+        assert_eq!(settled.get(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Tween runs on ticks but was used with frame-clock time")]
+    fn tick_tween_sampled_with_time_panics_in_debug() {
+        let mut tween = Tween::new(0.0, 1.0, 10);
+        let _ = tween.value_at(ms(5));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Sequence runs on frame-clock time but was used with ticks")]
+    fn mixed_sequence_segments_panic_in_debug() {
+        let _ = Sequence::new()
+            .then_over(0.0, 1.0, ms(100), ease_linear)
+            .then(1.0, 0.0, 10, ease_linear);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Stagger runs on frame-clock time but was used with ticks")]
+    fn time_stagger_with_tick_delay_panics_in_debug() {
+        let _ = Stagger::over(0.0, 1.0, ms(100)).delay(3);
     }
 
     /// Regression test for issue #130: valid segment_easing index does not panic.

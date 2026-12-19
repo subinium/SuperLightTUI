@@ -29,6 +29,9 @@ static SOURCE: Mutex<Option<InputSource>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static WAKE: Mutex<Option<WakeHandle>> = Mutex::new(None);
 static FAILED: AtomicBool = AtomicBool::new(false);
+/// An [`interrupt`] that found no session source; the next one created takes
+/// it. Read and written only while holding the `WAKE` lock.
+static PENDING_INTERRUPT: AtomicBool = AtomicBool::new(false);
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 std::thread_local! {
@@ -39,6 +42,7 @@ std::thread_local! {
 struct WakeHandle {
     generation: u64,
     cancelled: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
     waker: Arc<Waker>,
 }
 
@@ -357,6 +361,8 @@ struct InputSource {
     eof: bool,
     generation: Option<u64>,
     cancelled: Arc<AtomicBool>,
+    /// Set by [`interrupt`]: the current or next `poll` returns early (#513).
+    interrupted: Arc<AtomicBool>,
     waker: Arc<Waker>,
 }
 
@@ -393,13 +399,19 @@ impl InputSource {
         )?;
         let mut source = Self::from_input(input)?;
         source.generation = Some(generation);
-        *WAKE
+        let mut wake = WAKE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WakeHandle {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *wake = Some(WakeHandle {
             generation,
             cancelled: Arc::clone(&source.cancelled),
+            interrupted: Arc::clone(&source.interrupted),
             waker: Arc::clone(&source.waker),
         });
+        if PENDING_INTERRUPT.swap(false, Ordering::AcqRel) {
+            source.interrupted.store(true, Ordering::Release);
+        }
+        drop(wake);
         Ok(source)
     }
 
@@ -437,6 +449,7 @@ impl InputSource {
             eof: false,
             generation: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            interrupted: Arc::new(AtomicBool::new(false)),
             waker,
         })
     }
@@ -498,6 +511,9 @@ impl InputSource {
             }
             if self.parser.reply == ReplyState::Candidate {
                 self.parser.expire_reply(Instant::now())?;
+            }
+            if self.interrupted.swap(false, Ordering::AcqRel) {
+                return Ok(!self.parser.events.is_empty());
             }
             let cached = !self.parser.events.is_empty();
             let remaining = timeout.map(|wait| wait.saturating_sub(start.elapsed()));
@@ -657,6 +673,23 @@ pub(super) fn cursor_position() -> io::Result<(u16, u16)> {
 
 pub(super) fn prepare() -> io::Result<()> {
     with_source(GENERATION.load(Ordering::Acquire), |_| Ok(()))
+}
+
+/// End the current input wait early, or the next one if none is in
+/// progress: [`poll`] returns `false` unless input is already queued. Lets
+/// another thread hand work to the run loop (a `SIGTSTP` request, #513).
+pub(super) fn interrupt() {
+    let wake = WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match wake.as_ref() {
+        Some(entry) => {
+            entry.interrupted.store(true, Ordering::Release);
+            let _ = entry.waker.wake();
+        }
+        // No session source yet: the first one ends its first wait at once.
+        None => PENDING_INTERRUPT.store(true, Ordering::Release),
+    }
 }
 
 pub(super) fn release() {
@@ -877,6 +910,49 @@ mod tests {
                 io::ErrorKind::Interrupted
             );
         }
+    }
+
+    /// #513: an interrupt ends a long wait early without inventing input,
+    /// and queued input still wins.
+    #[test]
+    fn interrupt_ends_a_wait_early_without_losing_input() {
+        let (mut source, mut writer) = pair();
+        let interrupted = Arc::clone(&source.interrupted);
+        let waker = Arc::clone(&source.waker);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let poller = std::thread::spawn(move || {
+            let result = source.poll(Some(Duration::from_secs(30)));
+            result_tx.send(result).unwrap();
+            source
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        interrupted.store(true, Ordering::Release);
+        waker.wake().unwrap();
+        let result = result_rx.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            // Failure cleanup only; a rescue byte never counts as a pass.
+            let _ = writer.write_all(b"!");
+        }
+        let mut source = poller.join().unwrap();
+        assert!(!result.unwrap().unwrap(), "interrupt reported input");
+        assert!(
+            !interrupted.load(Ordering::Acquire),
+            "interrupt not consumed"
+        );
+
+        // Set before the wait: the next poll returns at once, keeping input.
+        writer.write_all(b"a").unwrap();
+        assert!(source.poll(Some(Duration::from_secs(1))).unwrap());
+        interrupted.store(true, Ordering::Release);
+        assert!(source.poll(Some(Duration::from_secs(30))).unwrap());
+        assert_eq!(
+            source.read().unwrap(),
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+        );
+        interrupted.store(true, Ordering::Release);
+        let started = Instant::now();
+        assert!(!source.poll(Some(Duration::from_secs(30))).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

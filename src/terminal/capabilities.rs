@@ -190,18 +190,31 @@ impl Capabilities {
 #[cfg_attr(docsrs, doc(cfg(feature = "crossterm")))]
 pub fn capabilities() -> Capabilities {
     use std::sync::OnceLock;
-    static CACHE: CapabilityCache = CapabilityCache::new();
     static STDOUT_IS_TERMINAL: OnceLock<bool> = OnceLock::new();
 
     // The run loop reads the snapshot every frame: the settled result comes
     // first so that path costs one atomic load and no `isatty` syscall.
-    if let Some(caps) = CACHE.get() {
+    if let Some(caps) = CAPABILITY_CACHE.get() {
         return caps;
     }
     if !*STDOUT_IS_TERMINAL.get_or_init(|| io::stdout().is_terminal()) {
         return Capabilities::default();
     }
-    CACHE.resolve(probe_capabilities)
+    CAPABILITY_CACHE.resolve(probe_capabilities)
+}
+
+/// The cache behind [`capabilities()`].
+#[cfg(feature = "crossterm")]
+static CAPABILITY_CACHE: CapabilityCache = CapabilityCache::new();
+
+/// Whether the kept capability probe got the terminal's answer to the Kitty
+/// keyboard query, so [`Capabilities::kitty_keyboard`] is that answer rather
+/// than a default (#513). `false` when no probe ran, when it could not reach
+/// the terminal (the native reader already owned input) and when the
+/// terminal stayed silent.
+#[cfg(feature = "crossterm")]
+pub(super) fn kitty_keyboard_probe_answered() -> bool {
+    CAPABILITY_CACHE.kitty_keyboard_answered()
 }
 
 /// Outcome of one [`probe_capabilities`] run.
@@ -213,12 +226,17 @@ pub(super) struct CapabilityProbe {
     /// only reflects the environment and must not be kept: a later probe can
     /// still learn what the terminal supports.
     pub(super) settled: bool,
+    /// The Kitty keyboard / DA query got a reply, so
+    /// `capabilities.kitty_keyboard` is the terminal's answer (#513).
+    pub(super) kitty_keyboard_answered: bool,
 }
 
 /// Process-wide cache behind [`capabilities()`]: keeps the first settled probe.
 #[cfg(feature = "crossterm")]
 pub(super) struct CapabilityCache {
     settled: std::sync::OnceLock<Capabilities>,
+    /// [`CapabilityProbe::kitty_keyboard_answered`] of the kept probe.
+    kitty_keyboard_answered: std::sync::atomic::AtomicBool,
     /// One probe at a time: concurrent first calls must not interleave their
     /// queries on the terminal.
     probing: std::sync::Mutex<()>,
@@ -229,12 +247,19 @@ impl CapabilityCache {
     pub(super) const fn new() -> Self {
         Self {
             settled: std::sync::OnceLock::new(),
+            kitty_keyboard_answered: std::sync::atomic::AtomicBool::new(false),
             probing: std::sync::Mutex::new(()),
         }
     }
 
     pub(super) fn get(&self) -> Option<Capabilities> {
         self.settled.get().copied()
+    }
+
+    /// Whether the kept probe got an answer to the Kitty keyboard query.
+    pub(super) fn kitty_keyboard_answered(&self) -> bool {
+        self.kitty_keyboard_answered
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Return the settled capabilities, running `probe` when there are none
@@ -249,6 +274,10 @@ impl CapabilityCache {
         }
         let outcome = probe();
         if outcome.settled {
+            self.kitty_keyboard_answered.store(
+                outcome.kitty_keyboard_answered,
+                std::sync::atomic::Ordering::Release,
+            );
             let _ = self.settled.set(outcome.capabilities);
         }
         outcome.capabilities
@@ -264,11 +293,12 @@ impl CapabilityCache {
 pub(super) fn probe_capabilities() -> CapabilityProbe {
     let mut caps = Capabilities::default();
     let mut settled = true;
+    let mut kitty_keyboard_answered = false;
     if automatic_terminal_queries_allowed() {
         // One borrow of raw mode spans all four queries, so no reply can
         // arrive in canonical mode between two of them.
         match QueryRawMode::acquire() {
-            Some(_raw_mode) => query_capabilities(&mut caps),
+            Some(_raw_mode) => kitty_keyboard_answered = query_capabilities(&mut caps),
             None => settled = false,
         }
     }
@@ -276,12 +306,16 @@ pub(super) fn probe_capabilities() -> CapabilityProbe {
     CapabilityProbe {
         capabilities: caps,
         settled,
+        kitty_keyboard_answered,
     }
 }
 
-/// Run the startup queries and fold their replies into `caps`.
+/// Run the startup queries and fold their replies into `caps`. Returns
+/// whether the Kitty keyboard / DA query got a reply: none arrives when the
+/// terminal is silent or the native reader already owns input, and then
+/// `caps.kitty_keyboard` says nothing about the terminal (#513).
 #[cfg(feature = "crossterm")]
-fn query_capabilities(caps: &mut Capabilities) {
+fn query_capabilities(caps: &mut Capabilities) -> bool {
     // Total stdin wait is bounded to ≤180ms (90 + 30 + 30 + 30) so a
     // silent terminal cannot stall startup beyond a small multiple of the
     // existing OSC-11 budget. A responsive terminal replies in well under
@@ -290,7 +324,9 @@ fn query_capabilities(caps: &mut Capabilities) {
     // DA-aware read drains both replies (in order) when supported.
     // The Kitty keyboard query `CSI ? u` is sent in the same write, ahead
     // of DA1, so the DA1 reply doubles as its "unsupported" sentinel.
-    if let Some(resp) = read_da_response(Duration::from_millis(90)) {
+    let da_reply = read_da_response(Duration::from_millis(90));
+    let kitty_keyboard_answered = da_reply.is_some();
+    if let Some(resp) = da_reply {
         parse_da1(&resp, caps);
         parse_da2(&resp, caps);
         caps.kitty_keyboard = parse_kitty_keyboard_reply(&resp).is_some();
@@ -328,6 +364,7 @@ fn query_capabilities(caps: &mut Capabilities) {
             None => {}
         }
     }
+    kitty_keyboard_answered
 }
 
 /// Fill in what the environment says about the terminal and apply the
@@ -381,20 +418,24 @@ fn apply_environment_capabilities(caps: &mut Capabilities) {
 /// * `policy_allowed`: multiplexer / env policy
 ///   ([`kitty_keyboard_allowed_env`]); already folds in the force and disable
 ///   flags.
-/// * `probe_ran`: startup queries ran, so `confirmed` is meaningful.
+/// * `probe_answered`: the startup probe got the terminal's reply to the
+///   Kitty keyboard / DA query ([`kitty_keyboard_probe_answered`]), so
+///   `confirmed` is meaningful.
 /// * `confirmed`: the terminal answered `CSI ? u`.
 /// * `forced`: `SLT_FORCE_KITTY_KEYBOARD`.
 ///
-/// Where queries cannot run (zellij, Windows, unidentified PTYs) the decision
-/// falls back to policy alone so allowlisted hosts keep working.
+/// Where the probe got no answer — queries cannot run (zellij, Windows,
+/// unidentified PTYs), the native reader already owned input, or the
+/// terminal stayed silent — the decision falls back to policy alone so
+/// allowlisted hosts keep working (#513).
 pub(super) fn kitty_keyboard_push_decision(
     requested: bool,
     policy_allowed: bool,
-    probe_ran: bool,
+    probe_answered: bool,
     confirmed: bool,
     forced: bool,
 ) -> bool {
-    requested && policy_allowed && (forced || confirmed || !probe_ran)
+    requested && policy_allowed && (forced || confirmed || !probe_answered)
 }
 
 /// Heuristic env-detection for iTerm2 OSC 1337 inline-image hosts (issue #265).

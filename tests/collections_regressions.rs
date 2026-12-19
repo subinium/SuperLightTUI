@@ -4,44 +4,22 @@
 
 #![allow(unused_must_use)]
 
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
 use slt::{
     CalendarState, Context, EventBuilder, KeyCode, KeyModifiers, TestBackend,
     widgets::{DirectoryTreeState, TableState, TreeNode, TreeState},
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 
 // ── Allocation counting ──────────────────────────────────────────────────
 
-/// Counts allocations per thread, so a measurement sees only the test that
-/// takes it however the harness schedules the others.
-struct CountingAllocator;
-
-thread_local! {
-    // Const-initialised: reading it from inside the allocator never allocates.
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // `try_with` fails only during thread teardown, when nothing measures.
-        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-/// Allocations made by the current thread while `f` runs.
+/// Allocations made by the current thread while `f` runs, so a measurement
+/// sees only the test that takes it however the harness schedules the
+/// others.
 fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let before = ALLOCATIONS.with(Cell::get);
-    let result = f();
-    (result, ALLOCATIONS.with(Cell::get) - before)
+    let (result, cost) = counting_alloc::measure(f);
+    (result, cost.allocs)
 }
 
 // ── Table: multi-selection follows data rows ─────────────────────────────

@@ -1,68 +1,37 @@
 //! Allocation budgets for the frame hot paths.
 //!
 //! Each test wraps a hot path (frame render, wrap_segments, kitty placement
-//! flush, dim_buffer modal) in a counting global allocator and asserts the
-//! allocation count drops to a near-zero steady-state.
+//! flush, dim_buffer modal) in the shared counting global allocator
+//! (`tests/support/counting_alloc.rs`) and asserts the allocation count drops
+//! to a near-zero steady-state.
 //!
 //! # Cross-test isolation (#240)
 //!
-//! The global allocator counts an allocation only when the thread making it
-//! is inside `measure_allocs()` (a const-initialised thread-local
-//! `MEASURING` flag). Allocations from any other thread (sibling tests, the
-//! test harness reporting results or spawning the next test) never reach
-//! `ALLOC_COUNT`, however loaded the machine is.
+//! `measure_allocs()` counts only the allocations the calling thread makes
+//! while its closure runs: the counters are per thread, so allocations from
+//! any other thread (sibling tests, the test harness reporting results or
+//! spawning the next test) never reach a measurement, however loaded the
+//! machine is.
 //!
-//! `ALLOC_COUNT` itself is shared, so two measurements must not overlap:
-//! every `#[test]` in this file grabs `measure_lock` at the top of
-//! the function body. That serialises the *whole* file at the test-function
-//! granularity (one binary = one mutex), so `cargo test --all-features` is
-//! reliable even without `--test-threads=1`. `measure_allocs()` itself uses
-//! `try_lock` since the caller already holds the guard — the only purpose of
-//! the inner attempt is to belt-and-braces against future tests that forget
-//! to call `enter_perf_test()` at the top.
+//! Every `#[test]` in this file also grabs `measure_lock` at the top of the
+//! function body. That serialises the *whole* file at the test-function
+//! granularity (one binary = one mutex), so no process-wide state a hot path
+//! touches can change under a measurement, and `cargo test --all-features`
+//! is reliable even without `--test-threads=1`. `measure_allocs()` itself
+//! uses `try_lock` since the caller already holds the guard — the only
+//! purpose of the inner attempt is to belt-and-braces against future tests
+//! that forget to call `enter_perf_test()` at the top.
 
 #![allow(clippy::unwrap_used)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct CountingAllocator;
-
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    // Const-initialised, so reading it never allocates (the allocator below
-    // reads it on every allocation).
-    static MEASURING: Cell<bool> = const { Cell::new(false) };
-}
-
-fn measuring() -> bool {
-    // `try_with` fails only during thread teardown, when nothing is measured.
-    MEASURING.try_with(Cell::get).unwrap_or(false)
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe {
-            if measuring() {
-                ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            System.alloc(layout)
-        }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
 
 /// Serialises every `#[test]` in this file. Held by `enter_perf_test()` for
-/// the lifetime of each test function so the parallel test runner cannot
-/// interleave allocator activity from a sibling test into a measurement.
+/// the lifetime of each test function so the parallel test runner never runs
+/// two of them at once.
 fn measure_lock() -> &'static Mutex<()> {
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -71,7 +40,7 @@ fn measure_lock() -> &'static Mutex<()> {
 /// Acquire the file-wide test mutex. Every `#[test]` body must call this on
 /// its first line and bind the returned guard to a `_guard` local — the
 /// guard's `Drop` releases the mutex when the test function exits, so the
-/// next test in line gets a clean global allocator state.
+/// next test in line runs alone.
 #[must_use = "binding the guard to `_guard` keeps the file-wide test serialisation alive"]
 fn enter_perf_test() -> std::sync::MutexGuard<'static, ()> {
     measure_lock().lock().unwrap()
@@ -81,16 +50,12 @@ fn measure_allocs<R>(label: &'static str, f: impl FnOnce() -> R) -> (R, usize) {
     // The caller (each `#[test]` fn) already holds `measure_lock` via
     // `enter_perf_test()`, so a recursive `lock()` would deadlock. `try_lock`
     // is a belt-and-braces guard: if a future test forgets the file-wide
-    // `_guard`, the failed try_lock at least prevents two threads from
-    // toggling `MEASURING` at once.
+    // `_guard`, the failed try_lock at least keeps two measurements from
+    // overlapping.
     let _maybe_guard = measure_lock().try_lock();
-    ALLOC_COUNT.store(0, Ordering::Relaxed);
-    MEASURING.with(|m| m.set(true));
-    let r = f();
-    MEASURING.with(|m| m.set(false));
-    let count = ALLOC_COUNT.load(Ordering::Relaxed);
-    eprintln!("[{}] allocations = {}", label, count);
-    (r, count)
+    let (r, cost) = counting_alloc::measure(f);
+    eprintln!("[{}] allocations = {}", label, cost.allocs);
+    (r, cost.allocs)
 }
 
 // ---------------------------------------------------------------------------

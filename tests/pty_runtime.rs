@@ -3,14 +3,23 @@
 //! Spawns this test binary as a PTY child to check panic recovery in inline
 //! and fullscreen modes, inline mouse viewports, zero-size terminals, async
 //! idle ticks and cancellation, native Tab / Ctrl+C responsiveness while
-//! navigation input is queued, and the `handle_ctrl_c(false)` opt-out.
+//! navigation input is queued, the `handle_ctrl_c(false)` opt-out, and an
+//! external `SIGTSTP` suspending between frames (#513).
 
 #![cfg(all(unix, feature = "async"))]
 
 use slt::{RunConfig, TaskHandle, TaskOutcome};
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// Printed by the slow frame of the `suspend_external` case before it
+/// sleeps; the driver sends `SIGTSTP` when it sees this.
+const SLOW_FRAME_MARKER: &str = "\x1b]777;SLT_SLOW_FRAME\x07";
+/// Drawn only by the slow frame, so its bytes show when that frame was
+/// flushed.
+const SLOW_FRAME_TEXT: &str = "SLOW_FRAME_DONE";
 
 #[test]
 fn runtime_pty_child() {
@@ -137,6 +146,31 @@ fn runtime_pty_child() {
         assert_eq!(form.fields[9].input.value, "ZFIELD_09");
         assert_eq!(form.fields[0].input.value, "FIELD_00");
         println!("SLT_RESULT focus_scroll=true");
+        return;
+    }
+    if case == "suspend_external" {
+        // #513: frame 5 announces itself and then takes 300 ms, so the
+        // driver's `SIGTSTP` arrives while the frame is being built. Every
+        // frame changes the screen, so any frame written after the teardown
+        // would show up as bytes.
+        let start = Instant::now();
+        let mut frame = 0u32;
+        slt::run_with(RunConfig::default(), |ui| {
+            frame += 1;
+            if frame == 5 {
+                print!("{SLOW_FRAME_MARKER}");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                ui.text(SLOW_FRAME_TEXT);
+            }
+            ui.text(format!("FRAME {frame:05}"));
+            // Failure bound only: the driver rejects a run that ends here.
+            if ui.key('q') || start.elapsed() > Duration::from_secs(20) {
+                ui.quit();
+            }
+        })
+        .unwrap();
+        println!("SLT_RESULT suspended frames={frame}");
         return;
     }
     if case == "ctrl_c_opt_out" {
@@ -380,4 +414,259 @@ fn queued_navigation_respects_async_fps_wait() {
 #[test]
 fn async_disconnect_drains_received_navigation_and_text() {
     verify("pending_disconnect");
+}
+
+// ── External SIGTSTP (#513) ─────────────────────────────────────────────
+
+const ALT_SCREEN_ENTER: &[u8] = b"\x1b[?1049h";
+const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
+
+fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack
+        .get(from..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|at| at + from)
+}
+
+/// This test binary running one child case on its own PTY, in a new session
+/// like the Python drivers start it, with the controller read on a thread.
+struct PtyChild {
+    child: std::process::Child,
+    controller: std::fs::File,
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl PtyChild {
+    fn spawn(case: &str) -> Self {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::pty::OpenptFlags;
+
+        let controller = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        rustix::pty::grantpt(&controller).unwrap();
+        rustix::pty::unlockpt(&controller).unwrap();
+        let path = rustix::pty::ptsname(&controller, Vec::new()).unwrap();
+        let user = rustix::fs::open(path, OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap();
+        rustix::termios::tcsetwinsize(
+            &user,
+            rustix::termios::Winsize {
+                ws_row: 24,
+                ws_col: 40,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+
+        // `setsid` without unsafe code: Python starts the new session, then
+        // becomes this binary (same pid, so signals reach the child).
+        let mut command = std::process::Command::new("python3");
+        command
+            .args([
+                "-c",
+                "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime_pty_child", "--nocapture"])
+            .env_clear()
+            .envs(std::env::vars().filter(|(key, _)| {
+                !key.starts_with("SLT_")
+                    && !matches!(
+                        key.as_str(),
+                        "TERM_PROGRAM"
+                            | "TMUX"
+                            | "STY"
+                            | "ZELLIJ"
+                            | "ZELLIJ_SESSION_NAME"
+                            | "SSH_TTY"
+                            | "SSH_CONNECTION"
+                            | "MOSH_IP"
+                    )
+            }))
+            .env("TERM", "xterm-256color")
+            .env("SLT_DISABLE_TERMINAL_QUERIES", "1")
+            .env("SLT_RUNTIME_TEST_CASE", case)
+            .stdin(user.try_clone().unwrap())
+            .stdout(user.try_clone().unwrap())
+            .stderr(user);
+        let child = command.spawn().unwrap();
+        // Drop the parent's copies of the terminal end, so the controller
+        // reads EIO once the child is gone.
+        drop(command);
+
+        let controller = std::fs::File::from(controller);
+        let mut reader = controller.try_clone().unwrap();
+        let (sender, chunks) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 65536];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            controller,
+            chunks,
+            output: Vec::new(),
+        }
+    }
+
+    /// Collect output for `wait`.
+    fn pump(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.chunks.recv_timeout(left) {
+                Ok(chunk) => self.output.extend_from_slice(&chunk),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Offset of the first `needle` at or after `from`, waiting for it.
+    fn wait_for(&mut self, needle: &[u8], from: usize, what: &str) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(at) = find_from(&self.output, needle, from) {
+                return at;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("{what} never arrived: {:?}", self.tail());
+            };
+            if let Ok(chunk) = self
+                .chunks
+                .recv_timeout(left.min(Duration::from_millis(50)))
+            {
+                self.output.extend_from_slice(&chunk);
+            }
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{name} failed");
+    }
+
+    /// Whether the child is stopped (job-control stop, state `T`).
+    fn stopped(&self) -> bool {
+        let pid = self.child.id();
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state follows the parenthesized command name.
+            return stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('T'));
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii_start().starts_with(b"T"))
+    }
+
+    fn tail(&self) -> String {
+        let start = self.output.len().saturating_sub(600);
+        String::from_utf8_lossy(&self.output[start..]).into_owned()
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// After a suspend teardown at `teardown`: wait for the stop, then check
+/// that nothing was written after the teardown.
+fn assert_stopped_after(pty: &mut PtyChild, teardown: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pty.stopped() {
+        assert!(Instant::now() < deadline, "the child did not stop");
+        pty.pump(Duration::from_millis(5));
+    }
+    // Everything written before the stop has reached the controller by now.
+    pty.pump(Duration::from_millis(200));
+    let after_teardown = &pty.output[teardown + ALT_SCREEN_LEAVE.len()..];
+    assert!(
+        after_teardown.is_empty(),
+        "bytes written after the teardown, onto the shell's screen: {:?}",
+        String::from_utf8_lossy(after_teardown)
+    );
+}
+
+/// Continue the stopped child; returns the offset of the re-entered session
+/// once its full redraw arrived.
+fn resume_after(pty: &mut PtyChild, teardown: usize) -> usize {
+    pty.signal("CONT");
+    let resumed = pty.wait_for(ALT_SCREEN_ENTER, teardown, "the resume");
+    // The full redraw repaints every cell, including the frame counter.
+    pty.wait_for(b"FRAME 0", resumed, "the redraw after resume");
+    resumed
+}
+
+/// #513: `kill -TSTP` from outside suspends on the run-loop thread. The
+/// frame being built when the signal arrived is flushed before the teardown,
+/// nothing is written between the teardown and the stop, and `SIGCONT`
+/// re-enters the session with a full redraw. Ctrl+Z typed at the terminal
+/// takes the same path.
+#[test]
+fn external_sigtstp_suspends_between_frames_and_resumes() {
+    let mut pty = PtyChild::spawn("suspend_external");
+    let marker = pty.wait_for(SLOW_FRAME_MARKER.as_bytes(), 0, "the slow frame");
+    pty.signal("TSTP");
+
+    let teardown = pty.wait_for(ALT_SCREEN_LEAVE, marker, "the suspend teardown");
+    let slow_frame = find_from(&pty.output, SLOW_FRAME_TEXT.as_bytes(), marker);
+    assert!(
+        slow_frame.is_some_and(|at| at < teardown),
+        "the frame in progress was not flushed before the teardown: {:?}",
+        pty.tail()
+    );
+    assert_stopped_after(&mut pty, teardown);
+    let resumed = resume_after(&mut pty, teardown);
+
+    // Ctrl+Z typed at the terminal (a key in raw mode) still suspends.
+    pty.controller.write_all(b"\x1a").unwrap();
+    let teardown = pty.wait_for(ALT_SCREEN_LEAVE, resumed, "the Ctrl+Z teardown");
+    assert_stopped_after(&mut pty, teardown);
+    resume_after(&mut pty, teardown);
+
+    pty.controller.write_all(b"q").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = pty.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not quit: {:?}",
+            pty.tail()
+        );
+        pty.pump(Duration::from_millis(20));
+    };
+    pty.pump(Duration::from_millis(100));
+    assert!(status.success(), "child failed: {:?}", pty.tail());
+    assert!(
+        find_from(&pty.output, b"SLT_RESULT suspended", 0).is_some(),
+        "{:?}",
+        pty.tail()
+    );
+    let count = |needle: &[u8]| {
+        pty.output
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    };
+    assert_eq!(
+        (count(ALT_SCREEN_ENTER), count(ALT_SCREEN_LEAVE)),
+        (3, 3),
+        "two suspends and one exit"
+    );
 }

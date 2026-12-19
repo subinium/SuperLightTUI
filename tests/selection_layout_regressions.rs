@@ -2,8 +2,8 @@
 //! grid column alignment, screen navigation identity, large select / palette
 //! lists, gutter highlights, and public state fields set out of range.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
 use slt::widgets::PickerMode;
 use slt::{
@@ -14,38 +14,10 @@ use slt::{
 
 // ── allocation counting ──────────────────────────────────────────────
 
-struct CountingAllocator;
-
-thread_local! {
-    /// `Some(count)` while this thread measures. Const-initialised, so the
-    /// allocator can read it without allocating. Per thread, so tests running
-    /// in parallel never see each other's allocations.
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // `try_with` fails only during thread teardown, when nothing measures.
-        let _ = ALLOCATIONS.try_with(|count| {
-            if let Some(n) = count.get() {
-                count.set(Some(n + 1));
-            }
-        });
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
+/// Allocations the current thread makes while `f` runs. Per thread, so tests
+/// running in parallel never see each other's allocations.
 fn count_allocations(f: impl FnOnce()) -> usize {
-    ALLOCATIONS.with(|count| count.set(Some(0)));
-    f();
-    ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0)
+    counting_alloc::measure(f).1.allocs
 }
 
 // ── helpers ──────────────────────────────────────────────────────────
@@ -426,21 +398,22 @@ fn long_select_dropdown_shows_the_same_frames() {
         ],
     );
 
+    // #511: the panel scrolls so the cursor stays visible.
     tb.run_with_events(downs(30), &mut frame);
     assert_frame(
         &tb,
         &[
             "╭────────────────────────────────╮",
-            "│  item 0                        │",
-            "│  item 1                        │",
-            "│  item 2                        │",
-            "│  item 3                        │",
-            "│  item 4                        │",
-            "│  item 5                        │",
-            "│  item 6                        │",
-            "│  item 7                        │",
-            "│  item 8                        │",
-            "│  item 9                        │",
+            "│  item 21                       │",
+            "│  item 22                       │",
+            "│  item 23                       │",
+            "│  item 24                       │",
+            "│  item 25                       │",
+            "│  item 26                       │",
+            "│  item 27                       │",
+            "│  item 28                       │",
+            "│  item 29                       │",
+            "│▸ item 30                       │",
             "╰────────────────────────────────╯",
         ],
     );
@@ -647,7 +620,7 @@ fn long_command_palette_shows_the_same_frames() {
         ],
     );
 
-    // The selection runs past the visible rows.
+    // #511: the list scrolls to keep the selection on screen.
     tb.run_with_events(downs(30), &mut frame);
     assert_frame(
         &tb,
@@ -657,19 +630,19 @@ fn long_command_palette_shows_the_same_frames() {
             "          │ ╭─────────────────────────────────╮ │",
             "          │ │ Type to search...               │ │",
             "          │ ╰─────────────────────────────────╯ │",
-            "          │   cmd 0                             │",
-            "          │   cmd 1                             │",
-            "          │   cmd 2  (Ctrl+K)                   │",
-            "          │   cmd 3                             │",
-            "          │   cmd 4                             │",
-            "          │   cmd 5                             │",
-            "          │   cmd 6                             │",
+            "          │   cmd 25                            │",
+            "          │   cmd 26                            │",
+            "          │   cmd 27                            │",
+            "          │   cmd 28                            │",
+            "          │   cmd 29                            │",
+            "          │ ▸ cmd 30                            │",
+            "          │     description 30                  │",
             "          │                                     │",
             "          ╰─────────────────────────────────────╯",
         ],
     );
 
-    // A hidden selected row still sizes the palette by its description.
+    // The selected row's description sizes the palette.
     tb.run_with_events(downs(270), &mut frame);
     assert_frame(
         &tb,
@@ -679,13 +652,13 @@ fn long_command_palette_shows_the_same_frames() {
             "  │ ╭─────────────────────────────────────────────────╮ │",
             "  │ │ Type to search...                               │ │",
             "  │ ╰─────────────────────────────────────────────────╯ │",
-            "  │   cmd 0                                             │",
-            "  │   cmd 1                                             │",
-            "  │   cmd 2  (Ctrl+K)                                   │",
-            "  │   cmd 3                                             │",
-            "  │   cmd 4                                             │",
-            "  │   cmd 5                                             │",
-            "  │   cmd 6                                             │",
+            "  │   cmd 295                                           │",
+            "  │   cmd 296                                           │",
+            "  │   cmd 297                                           │",
+            "  │   cmd 298                                           │",
+            "  │   cmd 299                                           │",
+            "  │ ▸ cmd 300                                           │",
+            "  │     description 300, wider than every command label │",
             "  │                                                     │",
             "  ╰─────────────────────────────────────────────────────╯",
         ],

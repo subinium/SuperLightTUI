@@ -4,71 +4,25 @@
 //! without bound, and a frame that shows unchanged content must not redo the
 //! work of preparing it (parsing markdown, copying or encoding an image).
 //!
-//! Work is observed through a counting global allocator: parsing a document
-//! or copying an image allocates in proportion to its size, while replaying
-//! an already prepared one does not. Counting only happens on the measuring
-//! thread, and every test takes [`serial`] first because the caches under
-//! test are process-wide.
+//! Work is observed through the shared counting global allocator
+//! (`tests/support/counting_alloc.rs`): parsing a document or copying an
+//! image allocates in proportion to its size, while replaying an already
+//! prepared one does not. Counting only happens on the measuring thread, and
+//! every test takes [`serial`] first because the caches under test are
+//! process-wide.
 
 #![allow(clippy::unwrap_used)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+
 use std::sync::{Mutex, MutexGuard};
 
 use slt::widgets::{StreamingMarkdownState, StreamingTextState};
 use slt::{Context, TestBackend, ToastLevel, ToastState};
 
-struct CountingAllocator;
-
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Bytes currently allocated by the whole process.
-static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
-
-thread_local! {
-    // Const-initialised, so reading it from the allocator never allocates.
-    static MEASURING: Cell<bool> = const { Cell::new(false) };
-}
-
-fn measuring() -> bool {
-    // `try_with` fails only during thread teardown, when nothing is measured.
-    MEASURING.try_with(Cell::get).unwrap_or(false)
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if measuring() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if measuring() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
-        }
-        LIVE_BYTES.fetch_add(
-            new_size as isize - layout.size() as isize,
-            Ordering::Relaxed,
-        );
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-/// Allocations made while a closure ran on this thread.
+/// Allocations made while a closure ran on this thread. `bytes` counts what
+/// each allocation added: a reallocation is charged only what it grew by.
 #[derive(Debug, Clone, Copy)]
 struct Cost {
     allocations: usize,
@@ -76,19 +30,16 @@ struct Cost {
 }
 
 fn measure(work: impl FnOnce()) -> Cost {
-    ALLOC_COUNT.store(0, Ordering::Relaxed);
-    ALLOC_BYTES.store(0, Ordering::Relaxed);
-    MEASURING.with(|flag| flag.set(true));
-    work();
-    MEASURING.with(|flag| flag.set(false));
+    let ((), cost) = counting_alloc::measure(work);
     Cost {
-        allocations: ALLOC_COUNT.load(Ordering::Relaxed),
-        bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+        allocations: cost.allocs,
+        bytes: cost.grown_bytes,
     }
 }
 
+/// Bytes currently allocated by the whole process.
 fn live_bytes() -> isize {
-    LIVE_BYTES.load(Ordering::Relaxed)
+    counting_alloc::live_bytes()
 }
 
 /// Serialises the tests of this file and starts each from empty caches.

@@ -237,6 +237,49 @@ fn main() -> std::io::Result<()> {
 | `ui.set_dark_mode(bool)` | Enable or disable dark mode |
 | `ui.light_dark(light, dark)` | Returns `light` in light mode, `dark` in dark mode |
 
+### Theme files and hot reload
+
+With the `serde` feature a theme can live in a TOML file: a `[theme]` table
+(missing fields fall back to `Theme::dark()`) and an optional `[widgets]`
+table. `ThemeFile::load(path)` / `ThemeFile::from_toml_str(src)` read one
+once. The `theme-watch` feature adds `ThemeWatcher`, which watches the file and
+hands back each saved version:
+
+<!-- slt-check: {"name": "th_theme_watcher", "features": ["crossterm", "theme-watch"], "context": "module"} -->
+```rust
+use slt::{Color, Context, RunConfig, ThemeLoadError, ThemeWatcher};
+
+fn main() -> std::io::Result<()> {
+    let mut watcher = ThemeWatcher::new("theme.toml").map_err(std::io::Error::other)?;
+    let config = RunConfig::default().theme(watcher.current().theme);
+    slt::run_with(config, move |ui: &mut Context| {
+        // Once per frame: Some only when a save parsed.
+        if let Some(file) = watcher.poll() {
+            ui.set_theme(file.theme);
+        }
+        // Why the file on disk is not the theme in use, until it is fixed.
+        match watcher.last_error() {
+            Some(ThemeLoadError::Parse(message)) => {
+                ui.text(format!("theme.toml: {message}")).fg(Color::Red);
+            }
+            Some(error) => {
+                ui.text(format!("theme.toml: {error}")).dim();
+            }
+            None => {}
+        }
+        ui.text("Edit theme.toml and save.");
+    })
+}
+```
+
+A save that does not parse, or a file that cannot be read for a moment while
+an editor replaces it, leaves the last good theme in place
+(`watcher.current()`), and an emptied file is taken for a save in progress.
+Since 0.27.1 `poll()` prints nothing; the reason is in `watcher.last_error()`
+(`ThemeLoadError::Parse` or `ThemeLoadError::Io`) and clears once the file
+parses again. Earlier versions wrote it to stderr, on top of the UI.
+`cargo run --example theme_hot_reload --features theme-watch` runs a demo.
+
 ## WidgetColors
 
 Override individual widget colors without changing the global theme. Stateful widgets have a `_colored` variant that takes `&WidgetColors` as the last argument; `button` takes it as a chained `.colors(&c)`.

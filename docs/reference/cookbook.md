@@ -636,6 +636,7 @@ fn read_preview(path: &std::path::Path) -> Result<String, String> {
 - `FilePickerState` owns the directory listing. `.extensions(&[...])` filters non-directory entries; directories are always shown so you can navigate in.
 - `picker.selected_file()` returns `Option<&PathBuf>` only when the user picks a file with Enter — directories set `current_dir` instead and emit `changed = true` but no selection.
 - Always gate `std::fs::read_to_string` behind a size check. A runaway file read blocks the thread and the UI stops responding.
+- The listing itself is read on the frame thread. For a network mount or a directory with tens of thousands of entries, build the state with `.background_scan(true)` (0.27.1): the scan runs on a worker thread and the picker shows `(loading)` until it lands. See [Background scanning](state.md#background-scanning).
 - Pair a `ScrollState` with every long content region. Reset `offset = 0` when you swap the content — otherwise the previous file's scroll position leaks into the new file.
 
 ---
@@ -744,6 +745,15 @@ fn logs() -> (slt::RichLogState, slt::RichLogState) {
     (bounded, unbounded)
 }
 ```
+
+### A search box above a list swallows Up / Down / Enter
+
+A `textarea` owns Enter, Up and Down while focused, even one row high, so a
+list below a one-row `textarea` prompt cannot be navigated. Use `text_input`
+for the prompt: it leaves Up / Down to `ui.key_code(..)` and reports Enter as
+`response.submitted`. Build it with `TextInputState::new().inline(true)`
+(0.27.1) for a borderless `> query` line. The fzf-style recipe is in
+[Inline text input](widgets.md#inline-text-input).
 
 ### Delete the selected list item or table row
 

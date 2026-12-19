@@ -164,6 +164,33 @@ impl Event {
         })
     }
 
+    /// Create a key release event for any key, including the ones that are
+    /// not characters (Enter, arrows, function keys).
+    ///
+    /// The release counterpart of [`Event::key`]. Terminals report releases
+    /// only with the Kitty keyboard protocol; this builds one for tests and
+    /// custom backends. [`Context::key_code_release`](crate::Context::key_code_release)
+    /// matches it. Since 0.27.1.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{Event, KeyCode, KeyEventKind};
+    ///
+    /// let event = Event::key_code_release(KeyCode::Enter);
+    /// let key = event.as_key().expect("a key event");
+    /// assert_eq!(key.code, KeyCode::Enter);
+    /// assert_eq!(key.kind, KeyEventKind::Release);
+    /// assert_eq!(Event::key_code_release(KeyCode::Char('x')), Event::key_release('x'));
+    /// ```
+    pub fn key_code_release(code: KeyCode) -> Self {
+        Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+        })
+    }
+
     /// Create a paste event with the given text.
     pub fn paste(text: impl Into<String>) -> Self {
         Event::Paste(text.into())

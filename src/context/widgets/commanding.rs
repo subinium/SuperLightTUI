@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::DEFAULT_CHORD_TIMEOUT_TICKS;
-use crate::widgets::PaletteCommand;
+use crate::widgets::{ChordTimeout, PaletteCommand};
 
 impl Context {
     /// Conditionally render content when the named screen is active.
@@ -358,7 +358,29 @@ impl Context {
     ///
     /// Returns `false` when `name` is still present in `screens`' stack. Call
     /// this after popping runtime-generated detail screens to release their
-    /// isolated hook segment and saved focus entry.
+    /// isolated hook segment and saved focus entry. A screen keeps both
+    /// after it is popped, so that coming back to it restores its state,
+    /// until it is removed here or by
+    /// [`retain_screen_state`](Self::retain_screen_state).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut screens = slt::ScreenState::new("inbox");
+    /// screens.push("message-42");
+    /// let mut tb = slt::TestBackend::new(20, 2);
+    /// tb.render(|ui| {
+    ///     ui.screen("message-42", &mut screens, |ui| {
+    ///         let _ = ui.use_state(|| "reply draft".to_string());
+    ///     });
+    /// });
+    /// screens.pop();
+    /// tb.render(|ui| {
+    ///     // Message 42 was deleted: its screen never comes back.
+    ///     assert!(ui.remove_screen_state(&mut screens, "message-42"));
+    ///     assert_eq!(ui.screen_state_count(), 0);
+    /// });
+    /// ```
     pub fn remove_screen_state(&mut self, screens: &mut ScreenState, name: &str) -> bool {
         if screens.contains(name) {
             return false;
@@ -372,7 +394,24 @@ impl Context {
     ///
     /// Screens currently present in `screens`' stack are always kept. Returns
     /// the number of screen names removed from either the hook map or the
-    /// saved-focus map.
+    /// saved-focus map. With `|_| false`, called once per frame after the
+    /// screens are declared, every screen that left the stack is dropped:
+    /// this bounds an app whose screen names never repeat (one per opened
+    /// record), at the cost of popped screens starting fresh when shown
+    /// again.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut screens = slt::ScreenState::new("home");
+    /// # slt::TestBackend::new(20, 2).render(|ui| {
+    /// ui.screen("home", &mut screens, |ui| {
+    ///     ui.text("home");
+    /// });
+    /// // Keep "settings" for when it is opened again; drop popped detail views.
+    /// let _ = ui.retain_screen_state(&mut screens, |name| name == "settings");
+    /// # });
+    /// ```
     pub fn retain_screen_state(
         &mut self,
         screens: &mut ScreenState,
@@ -449,6 +488,30 @@ impl Context {
     // ── command palette ──────────────────────────────────────────────
 
     /// Render a command palette overlay.
+    ///
+    /// The list shows the matches that fit on the screen and scrolls to keep
+    /// the selected row in view (#511). Up / Down move the selection, Enter
+    /// runs it and Esc closes the palette; over the list, the mouse wheel
+    /// moves the selection and a click runs the command under the pointer.
+    /// After a command runs, `response.changed` is `true` and
+    /// [`CommandPaletteState::last_selected`] holds its index.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{CommandPaletteState, PaletteCommand};
+    ///
+    /// let mut palette = CommandPaletteState::new(vec![
+    ///     PaletteCommand::new("Save", "Write the file"),
+    ///     PaletteCommand::new("Quit", "Leave the app"),
+    /// ]);
+    /// palette.open = true;
+    /// # slt::TestBackend::new(60, 12).render(|ui| {
+    /// if ui.command_palette(&mut palette).changed {
+    ///     let _ran = palette.last_selected;
+    /// }
+    /// # });
+    /// ```
     pub fn command_palette(&mut self, state: &mut CommandPaletteState) -> Response {
         if !state.open {
             return Response::none();
@@ -456,6 +519,12 @@ impl Context {
 
         state.last_selected = None;
         let interaction_id = self.next_interaction_id();
+        // #511: the slot of the list, marked on its container below, so the
+        // pointer is matched against the rows drawn on the previous frame.
+        let list_id = self.reserve_interaction_slot();
+        // What that frame drew, before the keys below move the selection.
+        let drawn = (state.scroll_offset(), state.selected());
+        let mut query_changed = false;
         // Issue #453: an open palette owns typed keys, so `key()` shortcuts
         // stay quiet while the user searches.
         self.rollback.text_entry_claim = Some(crate::runtime::TextEntryKind::MultiLine);
@@ -503,6 +572,7 @@ impl Context {
                         state.input.replace_range(byte_idx..end_idx, "");
                         state.cursor -= 1;
                         state.set_selected(0);
+                        query_changed = true;
                     }
                     consumed_indices.push(i);
                 }
@@ -511,6 +581,7 @@ impl Context {
                     state.input.insert(byte_idx, ch);
                     state.cursor = grapheme_count(&state.input[..byte_idx + ch.len_utf8()]);
                     state.set_selected(0);
+                    query_changed = true;
                     consumed_indices.push(i);
                 }
                 _ => {}
@@ -531,14 +602,13 @@ impl Context {
                 state.input.insert_str(byte_idx, &inserted);
                 state.cursor = grapheme_count(&state.input[..inserted_end]);
                 state.set_selected(0);
+                query_changed = true;
             }
             consumed_indices.push(i);
         }
         self.consume_indices(consumed_indices);
 
         let query = (!state.input.is_empty()).then(|| state.input.clone());
-        let selected = state.selected();
-        let matches = state.filtered_view();
 
         let _ = self.modal(|ui| {
             let primary = ui.theme.primary;
@@ -568,41 +638,150 @@ impl Context {
                             }
                         });
 
-                    // The list does not scroll and is clipped at the bottom of
-                    // the screen, so at most a screenful of rows can be seen.
-                    // Laying out only those keeps a frame of a very long list
-                    // as cheap as a frame of a short one.
-                    let shown = matches.indices.len().min(ui.area_height as usize);
-                    for (list_idx, &cmd_idx) in matches.indices[..shown].iter().enumerate() {
-                        ui.command_palette_row(&matches.commands[cmd_idx], list_idx == selected);
+                    // The pointer is handled in here, where the modal owns
+                    // it, and before the rows so a wheel step shows at once.
+                    if !query_changed && state.drawn_before(ui.tick) {
+                        ui.command_palette_pointer(state, list_id, drawn);
                     }
-                    // Two of the rows left out still shape what is visible:
-                    // the widest row sets the palette's width, and the
-                    // selected row adds its description line, which may be
-                    // wider still. They go below the screenful, clipped like
-                    // every row down there, so the palette measures exactly
-                    // as it does with the whole list laid out.
-                    if let Some(widest) = matches.widest.filter(|&position| position >= shown) {
-                        ui.command_palette_row(&matches.commands[matches.indices[widest]], false);
-                    }
-                    if selected >= shown
-                        && let Some(&cmd_idx) = matches.indices.get(selected)
-                    {
-                        ui.command_palette_row(&matches.commands[cmd_idx], true);
-                    }
+                    state.mark_drawn(ui.tick);
 
+                    // #511: only the rows that fit below the query box are
+                    // laid out, which keeps a frame of a very long list as
+                    // cheap as a frame of a short one, and the window scrolls
+                    // to keep the selected row in it.
+                    let rows = ui.command_palette_rows(state, palette_pad);
+                    let len = state.filtered_indices_cached().len();
+                    state.scroll_to_selected(rows, len);
+                    let (offset, selected) = (state.scroll_offset(), state.selected());
+                    let matches = state.filtered_view();
+                    // The widest match sets the palette's width even while it
+                    // is scrolled out of view, so the panel keeps its size.
+                    let width = matches.widest.map_or(0, |position| {
+                        matches.commands[matches.indices[position]].row_width() + 2
+                    });
+
+                    ui.commands.push(Command::InteractionMarker(list_id));
+                    ui.commands
+                        .push(Command::BeginContainer(BeginContainerArgs {
+                            direction: Direction::Column,
+                            gap: 0,
+                            align: Align::Start,
+                            align_self: None,
+                            justify: Justify::Start,
+                            border: None,
+                            border_sides: BorderSides::all(),
+                            border_style: Style::new(),
+                            bg_color: None,
+                            padding: Padding::default(),
+                            margin: Margin::default(),
+                            constraints: Constraints::default()
+                                .min_w(u32::try_from(width).unwrap_or(u32::MAX)),
+                            title: None,
+                            grow: 0,
+                            group_name: None,
+                        }));
+                    let end = offset.saturating_add(rows).min(matches.indices.len());
+                    for (position, &cmd_idx) in
+                        matches.indices[offset.min(end)..end].iter().enumerate()
+                    {
+                        ui.command_palette_row(
+                            &matches.commands[cmd_idx],
+                            offset + position == selected,
+                        );
+                    }
                     if matches.indices.is_empty() {
                         ui.styled(
                             "  No matching commands",
                             Style::new().dim().fg(ui.theme.text_dim),
                         );
                     }
+                    ui.commands.push(Command::EndContainer);
+                    ui.rollback.last_text_idx = None;
                 });
         });
 
         let mut response = self.response_for(interaction_id);
         response.changed = state.last_selected.is_some();
         response
+    }
+
+    /// How many command rows fit below the palette's query box: the screen
+    /// less the bordered, padded panel and the one-line bordered query box,
+    /// and less the line the selected row's description takes.
+    fn command_palette_rows(&self, state: &mut CommandPaletteState, pad: u32) -> usize {
+        let chrome = 2 + 2 * pad as usize + 3;
+        let lines = (self.area_height as usize).saturating_sub(chrome);
+        let selected = state.selected();
+        let view = state.filtered_view();
+        let described = view
+            .indices
+            .get(selected)
+            .is_some_and(|&index| !view.commands[index].description.is_empty());
+        lines.saturating_sub(usize::from(described)).max(1)
+    }
+
+    /// The wheel and left presses over the palette's list (#511), matched
+    /// against the rows of the previous frame: `drawn` is the scroll offset
+    /// and selection it drew with. The wheel moves the selection; a press on
+    /// a row runs that command, like Enter.
+    fn command_palette_pointer(
+        &mut self,
+        state: &mut CommandPaletteState,
+        list_id: usize,
+        drawn: (usize, usize),
+    ) {
+        let Some((rect, clicks)) = self.left_clicks_for_interaction(list_id) else {
+            return;
+        };
+        let clicks: smallvec::SmallVec<[(usize, u32); 2]> = clicks
+            .into_iter()
+            .map(|(event_index, mouse)| (event_index, mouse.y.saturating_sub(rect.y)))
+            .collect();
+        let step = self.scroll_lines_per_event.max(1) as isize;
+        let mut wheel: isize = 0;
+        let mut consumed: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+        for (event_index, mouse) in self.mouse_events_in_rect(rect) {
+            match mouse.kind {
+                MouseKind::ScrollUp => wheel -= step,
+                MouseKind::ScrollDown => wheel += step,
+                _ => continue,
+            }
+            consumed.push(event_index);
+        }
+
+        let (offset, drawn_selected) = drawn;
+        let view = state.filtered_view();
+        let len = view.indices.len();
+        let mut picked = None;
+        for &(event_index, line) in &clicks {
+            consumed.push(event_index);
+            // Rows from the top of the list as drawn; the selected one is
+            // followed by its description line, which belongs to it.
+            let mut line = line as usize;
+            for position in offset..len {
+                let described = position == drawn_selected
+                    && !view.commands[view.indices[position]].description.is_empty();
+                let height = 1 + usize::from(described);
+                if line < height {
+                    picked = Some(position);
+                    break;
+                }
+                line -= height;
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+
+        if let Some(position) = picked {
+            state.set_selected(position);
+            state.last_selected = state.filtered_indices_cached().get(position).copied();
+            state.open = false;
+        } else if wheel != 0 && len > 0 {
+            let moved = state.selected().saturating_add_signed(wheel);
+            state.set_selected(moved.min(len - 1));
+        }
+        self.consume_indices(consumed);
     }
 
     /// One row of the command palette list: the command and its shortcut,
@@ -642,8 +821,9 @@ impl Context {
     /// and `g` on the next returns `true` on the second frame. The partial
     /// prefix is cleared on a non-matching key press (vi semantics: `g` then
     /// `x` cancels a pending `gg`) or after
-    /// [`DEFAULT_CHORD_TIMEOUT_TICKS`](crate::DEFAULT_CHORD_TIMEOUT_TICKS) of
-    /// inactivity (measured on the same tick clock as notifications/animation).
+    /// [`DEFAULT_CHORD_TIMEOUT_TICKS`](crate::DEFAULT_CHORD_TIMEOUT_TICKS)
+    /// rendered frames of inactivity. Use
+    /// [`key_chord_within`](Self::key_chord_within) for a timeout in time.
     ///
     /// Returns `true` exactly once, on the frame that completes the sequence;
     /// the completing key event is consumed so downstream widgets in the same
@@ -678,8 +858,10 @@ impl Context {
 
     /// [`key_chord`](Self::key_chord) with an explicit per-call timeout in ticks.
     ///
-    /// A partial sequence is abandoned if `timeout_ticks` elapse on the tick
-    /// clock without a matching next key. Use this when a chord should be more
+    /// A partial sequence is abandoned if `timeout_ticks` rendered frames pass
+    /// without a matching next key, so the wall-clock timeout follows the
+    /// frame rate; [`key_chord_within`](Self::key_chord_within) takes a
+    /// `Duration` instead. Use this when a chord should be more
     /// forgiving (large value) or stricter (small value) than the
     /// [`DEFAULT_CHORD_TIMEOUT_TICKS`](crate::DEFAULT_CHORD_TIMEOUT_TICKS)
     /// default. All other behavior matches [`key_chord`](Self::key_chord).
@@ -695,13 +877,42 @@ impl Context {
     /// });
     /// ```
     pub fn key_chord_timeout(&mut self, seq: &str, timeout_ticks: u64) -> bool {
-        let tick = self.tick;
+        self.key_chord_until(seq, ChordTimeout::Ticks(timeout_ticks))
+    }
+
+    /// [`key_chord`](Self::key_chord) whose partial sequence is abandoned when
+    /// `timeout` of frame-clock time ([`time`](Self::time)) passes without a
+    /// matching next key.
+    ///
+    /// Unlike [`key_chord_timeout`](Self::key_chord_timeout), the timeout
+    /// lasts the same at any tick rate. All other behavior matches
+    /// [`key_chord`](Self::key_chord).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// slt::run(|ui: &mut slt::Context| {
+    ///     // The second `g` must follow the first within half a second.
+    ///     if ui.key_chord_within("gg", Duration::from_millis(500)) {
+    ///         // jump to top
+    ///     }
+    /// })?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    pub fn key_chord_within(&mut self, seq: &str, timeout: std::time::Duration) -> bool {
+        self.key_chord_until(seq, ChordTimeout::Time(timeout))
+    }
+
+    fn key_chord_until(&mut self, seq: &str, timeout: ChordTimeout) -> bool {
+        let (tick, time) = (self.tick, self.frame_time);
         let mut armed_at = self.chord.armed.iter().position(|armed| armed.seq == seq);
 
         // Expire a stale prefix first, with this call's timeout, so it cannot
         // outlive it behind the early returns below.
         if let Some(index) = armed_at
-            && tick.saturating_sub(self.chord.armed[index].last_tick) > timeout_ticks
+            && timeout.passed(&self.chord.armed[index], tick, time)
         {
             self.chord.armed.swap_remove(index);
             armed_at = None;
@@ -772,14 +983,16 @@ impl Context {
                 let armed = &mut self.chord.armed[index];
                 armed.matched = matched;
                 armed.last_tick = tick;
-                armed.timeout_ticks = timeout_ticks;
+                armed.last_time = time;
+                armed.timeout = timeout;
             }
             (None, 0) => {}
             (None, matched) => self.chord.armed.push(crate::widgets::ArmedChord {
                 seq: seq.to_string(),
                 matched,
                 last_tick: tick,
-                timeout_ticks,
+                last_time: time,
+                timeout,
             }),
         }
         false
@@ -830,3 +1043,6 @@ fn retain_longest_prefix(buf: &mut Vec<char>, target: &[char]) {
         buf.drain(0..start);
     }
 }
+
+#[cfg(test)]
+mod tests;

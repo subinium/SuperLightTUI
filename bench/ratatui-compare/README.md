@@ -238,8 +238,8 @@ virtual-list closure, and one `String` per nested-box label.
 
 ### Output bytes (`bytes`)
 
-Steady frames: SLT 16 bytes (BSU + ESU) when nothing changed versus ratatui 25
-(SGR resets plus hide-cursor). One changed cell (e, frame 3):
+Steady frames: SLT 0 bytes when nothing changed (16 bytes, the BSU + ESU pair,
+before 0.27.1) versus ratatui 25 (SGR resets plus hide-cursor). One changed cell (e, frame 3):
 
 - SLT, 36 bytes: `ESC[?2026h ESC[3;8H ESC[0m ESC[37m 3 ESC[0m ESC[?2026l`
 - ratatui, 32 bytes: `ESC[3;8H 3 ESC[39m ESC[49m ESC[59m ESC[0m ESC[?25l`

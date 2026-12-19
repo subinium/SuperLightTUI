@@ -82,6 +82,7 @@ constructing raw `Event` values. The most useful ones to know:
 | `.drag(x, y)` | mouse drag at `(x, y)` (button held) | scrubbing sliders, resizing splits |
 | `.hover(x, y)` / `.mouse_move(x, y)` | pointer motion, no button held | `hovered`, `group_hover_*`, tooltips (v0.26) |
 | `.key_release(c)` | key release for `c` | matched press/release pairs (e.g. modifier holds) |
+| `.key_code_release(code)` | key release for any `KeyCode` (Enter, arrows, F-keys) (0.27.1) | `ui.key_code_release(code)` handlers; `Event::key_code_release(code)` builds the same event |
 | `.focus_gained()` | terminal `FocusGained` event | windows/tabs gaining focus |
 | `.focus_lost()` | terminal `FocusLost` event | pause-on-blur, autosave |
 

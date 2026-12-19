@@ -36,6 +36,10 @@ pub struct SelectState {
     /// render) and every frame it stays open; the list is only filtered and
     /// measured again when the query or the items change.
     filter_cache: Option<SelectFilterCache>,
+    /// Issue #511: first filtered position the open dropdown drew, so a list
+    /// longer than the panel scrolls to keep the cursor visible and a click
+    /// maps to the row that was on screen.
+    scroll: usize,
 }
 
 /// The matches of one type-to-filter query; see [`SelectState::filter_view`].
@@ -96,6 +100,7 @@ impl SelectState {
             filter: String::new(),
             dropdown_drawn: false,
             filter_cache: None,
+            scroll: 0,
         }
     }
 
@@ -195,6 +200,26 @@ impl SelectState {
     pub(crate) fn set_cursor(&mut self, c: usize) {
         self.cursor = c;
     }
+
+    /// First filtered position drawn by the open dropdown (issue #511).
+    pub(crate) fn scroll_offset(&self) -> usize {
+        self.scroll
+    }
+
+    /// Scroll the open dropdown so the cursor is one of its `rows` visible
+    /// rows, moving the viewport as little as possible, and return the new
+    /// first visible position (issue #511).
+    pub(crate) fn scroll_to_cursor(&mut self, len: usize, rows: usize) -> usize {
+        let rows = rows.max(1);
+        let cursor = self.cursor.min(len.saturating_sub(1));
+        if cursor < self.scroll {
+            self.scroll = cursor;
+        } else if cursor >= self.scroll.saturating_add(rows) {
+            self.scroll = cursor + 1 - rows;
+        }
+        self.scroll = self.scroll.min(len.saturating_sub(rows));
+        self.scroll
+    }
 }
 
 // ── Radio ─────────────────────────────────────────────────────────────
@@ -238,6 +263,10 @@ pub struct MultiSelectState {
     pub cursor: usize,
     /// Set of selected option indices.
     pub selected: HashSet<usize>,
+    /// Issue #511: most option rows drawn at once; `None` draws every option.
+    max_visible: Option<usize>,
+    /// Issue #511: first option drawn while the list is windowed.
+    offset: usize,
 }
 
 impl MultiSelectState {
@@ -247,6 +276,71 @@ impl MultiSelectState {
             items: items.into_iter().map(Into::into).collect(),
             cursor: 0,
             selected: HashSet::new(),
+            max_visible: None,
+            offset: 0,
+        }
+    }
+
+    /// Builder: draw at most `rows` options at a time (since 0.27.1).
+    ///
+    /// A longer list shows a window of `rows` options that scrolls to keep
+    /// the cursor visible, followed by a dim `first-last / total` line. A
+    /// click toggles the option under the pointer and the mouse wheel over
+    /// the list moves the cursor. A list of at most `rows` options renders
+    /// exactly as without the limit. Without this option every option is
+    /// drawn, so an enclosing [`scrollable`](crate::Context::scrollable)
+    /// scrolls the whole list. `rows` below 1 counts as 1.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use slt::{TestBackend, widgets::MultiSelectState};
+    ///
+    /// let fonts: Vec<String> = (1..=40).map(|i| format!("font {i:02}")).collect();
+    /// let mut picker = MultiSelectState::new(fonts).max_visible(5);
+    /// let mut tb = TestBackend::new(30, 8);
+    /// tb.render(|ui| {
+    ///     let _ = ui.multi_select(&mut picker);
+    /// });
+    /// tb.assert_contains("font 05");
+    /// tb.assert_not_contains("font 06");
+    /// tb.assert_contains("1-5 / 40");
+    /// ```
+    #[must_use]
+    pub fn max_visible(mut self, rows: usize) -> Self {
+        self.max_visible = Some(rows.max(1));
+        self
+    }
+
+    /// The window of options drawn this frame, as `start..end`, and whether
+    /// the list is windowed. Scrolls the window as little as possible to
+    /// keep the cursor in it.
+    pub(crate) fn visible_window(&mut self) -> (std::ops::Range<usize>, bool) {
+        let len = self.items.len();
+        let Some(rows) = self.max_visible.filter(|&rows| rows < len) else {
+            self.offset = 0;
+            return (0..len, false);
+        };
+        let cursor = self.cursor.min(len - 1);
+        if cursor < self.offset {
+            self.offset = cursor;
+        } else if cursor >= self.offset + rows {
+            self.offset = cursor + 1 - rows;
+        }
+        self.offset = self.offset.min(len - rows);
+        (self.offset..self.offset + rows, true)
+    }
+
+    /// The window drawn on the previous frame, for mapping pointer rows to
+    /// options before this frame's window is computed.
+    pub(crate) fn drawn_window(&self) -> (std::ops::Range<usize>, bool) {
+        let len = self.items.len();
+        match self.max_visible.filter(|&rows| rows < len) {
+            Some(rows) => {
+                let start = self.offset.min(len - rows);
+                (start..start + rows, true)
+            }
+            None => (0..len, false),
         }
     }
 

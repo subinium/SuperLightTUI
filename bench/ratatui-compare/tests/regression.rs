@@ -107,43 +107,45 @@ struct ByteCeiling {
 
 /// Baseline at v0.25.0 (2eb49b6) in parentheses. Output bytes are exact, so
 /// steady ceilings equal the baseline; first-frame ceilings allow ~5% for
-/// theme or SGR-encoding changes. 16 steady bytes = BSU + ESU only.
+/// theme or SGR-encoding changes. Since 0.27.1 (#513) an unchanged frame
+/// writes nothing, so those steady ceilings are 0 (the baseline's 16 bytes
+/// were the BSU + ESU pair alone).
 const BYTE_CEILINGS: &[ByteCeiling] = &[
     // (1_008 / 16)
     ByteCeiling {
         workload: Workload::Dashboard,
         first: 1_060,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (2_309 / 16)
     ByteCeiling {
         workload: Workload::List,
         first: 2_430,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (2_300 / 16)
     ByteCeiling {
         workload: Workload::VirtualList,
         first: 2_420,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (5_292 / 16)
     ByteCeiling {
         workload: Workload::Table,
         first: 5_560,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (5_238 / 16)
     ByteCeiling {
         workload: Workload::TablePaged,
         first: 5_500,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (26_430 / 16)
     ByteCeiling {
         workload: Workload::Nested,
         first: 27_760,
-        steady: 16.0,
+        steady: 0.0,
     },
     // (1_008 / 44) — 36 since #489 dropped the duplicate `CSI 0m` before the
     // first styled run and at the end of the frame (ratatui: 32).
@@ -156,7 +158,7 @@ const BYTE_CEILINGS: &[ByteCeiling] = &[
     ByteCeiling {
         workload: Workload::Idle,
         first: 1_060,
-        steady: 16.0,
+        steady: 0.0,
     },
 ];
 
@@ -276,12 +278,12 @@ fn slt_output_bytes_within_ceilings() {
 }
 
 #[test]
-fn idle_frame_emits_only_sync_guards() {
-    // An unchanged frame must not repaint anything: exactly BSU + ESU.
+fn idle_frame_emits_nothing() {
+    // An unchanged frame must not write anything, not even the BSU/ESU pair.
     let fx = Fixtures::new();
     let mut r = slt_ratatui_compare::SltSinkRunner::new(Workload::Idle, &fx);
     for t in 0..3 {
         r.frame(t).expect("frame");
     }
-    assert_eq!(r.sink().output(), b"\x1b[?2026h\x1b[?2026l");
+    assert_eq!(r.sink().output(), b"");
 }

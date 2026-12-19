@@ -2,91 +2,32 @@
 //! documents, plus the behaviour those costs must not change.
 //!
 //! The cost tests count heap allocations (calls and requested bytes) made by
-//! one frame with a counting global allocator. A frame that copies or
-//! re-wraps a 1 MB document shows up as tens of thousands of allocations or
-//! megabytes requested, so the budgets below sit orders of magnitude under
-//! the document size and far above the frame's fixed overhead.
+//! one frame with the shared counting global allocator
+//! (`tests/support/counting_alloc.rs`). A frame that copies or re-wraps a
+//! 1 MB document shows up as tens of thousands of allocations or megabytes
+//! requested, so the budgets below sit orders of magnitude under the document
+//! size and far above the frame's fixed overhead.
 //!
-//! The counters are thread-local: only the thread inside [`measure`] counts,
-//! so tests in this file can run in parallel.
+//! The counters are thread-local: [`measure`] sees only the allocations of
+//! the thread that runs it, so tests in this file can run in parallel.
 
 #![allow(clippy::unwrap_used)]
 #![allow(unused_must_use)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 
+use counting_alloc::Cost;
 use proptest::prelude::*;
 use slt::event::Event;
 use slt::widgets::{TextInputState, TextareaState};
 use slt::{CodeEditorState, EventBuilder, KeyCode, KeyModifiers, Response, TestBackend};
 
-struct CountingAllocator;
-
-thread_local! {
-    // Const-initialised and without destructors, so the allocator can read
-    // them on every allocation without allocating itself.
-    static MEASURING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
-    static BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-fn record(size: usize) {
-    // `try_with` fails only during thread teardown, when nothing is measured.
-    if MEASURING.try_with(Cell::get).unwrap_or(false) {
-        let _ = ALLOCS.try_with(|count| count.set(count.get() + 1));
-        let _ = BYTES.try_with(|bytes| bytes.set(bytes.get() + size));
-    }
-}
-
-// SAFETY: every method forwards to `System` with the caller's arguments; the
-// only addition is a thread-local counter update, which never allocates.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: same contract as the caller's.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // A growing buffer may be copied whole, so charge its new size.
-        record(new_size);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-/// Heap traffic of one measured closure.
-#[derive(Debug, Clone, Copy)]
-struct Cost {
-    allocs: usize,
-    bytes: usize,
-}
-
+/// Heap traffic of one measured closure: `cost.allocs` calls and
+/// `cost.bytes` requested, a reallocation charged its whole new size because
+/// a growing buffer may be copied whole.
 fn measure<R>(label: &str, f: impl FnOnce() -> R) -> (R, Cost) {
-    ALLOCS.with(|count| count.set(0));
-    BYTES.with(|bytes| bytes.set(0));
-    MEASURING.with(|on| on.set(true));
-    let result = f();
-    MEASURING.with(|on| on.set(false));
-    let cost = Cost {
-        allocs: ALLOCS.with(Cell::get),
-        bytes: BYTES.with(Cell::get),
-    };
+    let (result, cost) = counting_alloc::measure(f);
     eprintln!(
         "[{label}] allocations = {}, bytes = {}",
         cost.allocs, cost.bytes

@@ -6,7 +6,7 @@ application supplies its own `cdylib`, wasm-bindgen entry point, and retained
 
 > **Deferred since 0.26 (#367).** Browser support is not part of the 0.26
 > or 0.27 releases. `slt-wasm` is not published with superlighttui 0.26.x or
-> 0.27.0; the latest version on crates.io is **slt-wasm 0.25.0**, which depends on superlighttui
+> 0.27.x; the latest version on crates.io is **slt-wasm 0.25.0**, which depends on superlighttui
 > 0.25.0. The crate stays in this repository (`publish = false`) and still
 > builds for `wasm32-unknown-unknown`, but CI and the release workflow no
 > longer build, test or publish it. Treat this page as the reference for the

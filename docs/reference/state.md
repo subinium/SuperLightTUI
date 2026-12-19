@@ -28,8 +28,9 @@ id, safe inside `if` / `match` / loops) return a `State<T>` handle, also
 exported as `StateHandle<T>`. Read it with `.get(ui)` and write it with
 `.get_mut(ui)`. `use_state_named` / `use_state_named_default` are deprecated
 aliases: named and keyed ids now share one slot map, so the same id reaches the
-same value through either call. Release stale keyed slots with
-`remove_state_keyed(id)` or `retain_state_keyed(..)`.
+same value through either call. Keyed slots stay until released: release
+stale ones with `remove_state_keyed(id)` or `retain_state_keyed(..)` (see
+[Releasing keyed and per-screen state](../guide/02-state.md#releasing-keyed-and-per-screen-state)).
 
 ## TextInputState
 
@@ -51,6 +52,7 @@ Single-line text input state. Pass `&mut TextInputState` to
 | `suggestions` | `Vec<String>` | Autocomplete candidates. |
 | `suggestion_index` | `usize` | Highlighted suggestion row. |
 | `show_suggestions` | `bool` | Whether suggestions popup is visible. |
+| `inline` | `bool` | Render as one borderless row instead of a bordered box (0.27.1). |
 
 ### Constructors
 
@@ -65,6 +67,7 @@ Single-line text input state. Pass `&mut TextInputState` to
 |-----------|-------------|
 | `max_length(self, len: usize) -> Self` | Builder: cap character count. |
 | `masked(self, on: bool) -> Self` | Builder: render `•` glyphs instead of the value. |
+| `inline(self, on: bool) -> Self` | Builder: draw the input as one borderless row, no padding, for `> query` prompts; same editing and key ownership (0.27.1). See [widgets](widgets.md#inline-text-input). |
 | `clear(&mut self)` | Empty the value, reset cursor, validation errors and suggestions. |
 | `set_value(&mut self, value: impl Into<String>)` | Replace the value (clamped to `max_length`), cursor to the end. |
 | `validate_now(&mut self, validator: impl Fn(&str) -> Result<(), String>)` | Run one validator now and store its error into `validation_error`. `validate` is the deprecated name. |
@@ -84,8 +87,8 @@ One recommended validation path each: standalone inputs use `add_validator`
 > the cloned state starts with an empty validator list. This is intentional —
 > re-register validators on the clone if you need them. Inherent fields
 > (`value`, `cursor`, `placeholder`, `max_length`, `validation_error`,
-> `masked`, `suggestions`, `suggestion_index`, `show_suggestions`) are copied
-> as expected.
+> `masked`, `suggestions`, `suggestion_index`, `show_suggestions`, `inline`)
+> are copied as expected.
 
 ### Minimal example
 
@@ -418,7 +421,7 @@ Directory browser with extension and hidden-file filters.
 | `selected_file` | `Option<PathBuf>` | The file the user confirmed. |
 | `show_hidden` | `bool` | Include dotfiles. |
 | `extensions` | `Vec<String>` | Allowed extensions (lowercase, no dot). |
-| `dirty` | `bool` | Set when `refresh()` should be called. |
+| `dirty` | `bool` | Set when the listing needs a new scan; stays set while a background scan runs. |
 
 ### Constructors
 
@@ -431,10 +434,11 @@ Directory browser with extension and hidden-file filters.
 |-----------|-------------|
 | `show_hidden(self, show: bool) -> Self` | Builder: include dotfiles. |
 | `extensions(self, exts: &[&str]) -> Self` | Builder: restrict to given extensions. |
+| `background_scan(self, on: bool) -> Self` | Builder (0.27.1): `file_picker` reads directories on a worker thread instead of the frame thread. Default `false`. |
 | `selected_file(&self) -> Option<&PathBuf>` | The chosen file, if any. |
-| `refresh(&mut self)` | Re-read the directory listing and retain errors in state. |
-| `try_refresh(&mut self) -> Result<(), FilePickerScanError>` | Fallible refresh for immediate control flow. |
-| `retry(&mut self)` | Mark the listing for another scan after a transient failure. |
+| `refresh(&mut self)` | Re-read the directory listing and retain errors in state. Always synchronous. |
+| `try_refresh(&mut self) -> Result<(), FilePickerScanError>` | Fallible refresh for immediate control flow. Always synchronous; supersedes a background scan in flight. |
+| `retry(&mut self)` | Mark the listing for another scan after a transient failure (a background scan in flight is superseded). |
 | `scan_status(&self) -> FilePickerScanStatus` | Read listing freshness. |
 | `scan_errors(&self) -> &[FilePickerScanError]` | Read all failures from the latest scan. |
 | `last_error(&self) -> Option<&FilePickerScanError>` | Read the most recent scan failure. |
@@ -447,6 +451,33 @@ let mut picker = FilePickerState::new(".").extensions(&["rs", "toml"]);
 picker.refresh();
 ui.file_picker(&mut picker);
 ```
+
+### Background scanning
+
+`file_picker` reads the directory on the frame thread, so a network mount or a
+directory with tens of thousands of entries stalls the frame for as long as
+`read_dir` and the per-file metadata take. Since 0.27.1,
+`background_scan(true)` moves that work to a worker thread: the frame that
+needs a listing starts the scan and returns, the widget shows `(loading)` (or,
+for a re-scan of the same directory, the previous entries under
+`(stale; refresh pending)`) and asks the run loop for frames until the result
+arrives. Entering another directory starts from an empty list rather than
+showing the old entries under the new path.
+
+<!-- slt-check: {"name": "file_picker_background_scan", "features": [], "context": "ui"} -->
+```rust
+let mut picker = FilePickerState::new(".").background_scan(true);
+if ui.file_picker(&mut picker).changed {
+    let _chosen = picker.selected_file();
+}
+```
+
+A result that arrives after the picker moved to another directory or changed
+its filters is discarded, and the worker stops early once no state is waiting
+for it. A clone made while a scan runs shares it; each copy applies the result
+on its own next frame. Where no thread can be started (`wasm32-unknown-unknown`)
+the scan runs synchronously, as without the option. `refresh()` and
+`try_refresh()` stay synchronous in both modes.
 
 ## FileEntry
 
@@ -646,8 +677,9 @@ Dropdown.
 | `placeholder` | `String` | Fallback label when `items` is empty. |
 | `filter` | `String` | Live type-to-filter query while open. |
 
-Option storage and the internal cursor are private. Use `items()` and
-`set_items()` to preserve cursor and selection bounds.
+Option storage, the internal cursor and the open list's scroll offset are
+private. Use `items()` and `set_items()` to preserve cursor and selection
+bounds.
 
 ### Constructors
 
@@ -675,7 +707,11 @@ ui.select(&mut dropdown);
 
 Since 0.26 the open list floats in an overlay below the trigger (above it near
 the bottom edge) instead of pushing the following widgets down. A click
-outside closes it and does not reach the widget underneath.
+outside closes it and does not reach the widget underneath. Since 0.27.1 a
+list longer than the panel scrolls to keep the highlighted row visible: Up /
+Down, the mouse wheel over the list, type-to-filter and reopening at a far
+`selected` all bring that row into view, and a click picks the row drawn under
+the pointer.
 
 ## MenuState
 
@@ -807,8 +843,8 @@ Source: `src/widgets/selection.rs`.
 | `cursor` | `usize` | Keyboard focus cursor. |
 | `selected` | `HashSet<usize>` | Checked indices. |
 
-Option storage is private. Use `items()` and `set_items()` so stale selected
-indices are pruned.
+Option storage and the window offset are private. Use `items()` and
+`set_items()` so stale selected indices are pruned.
 
 ### Constructors
 
@@ -823,6 +859,7 @@ indices are pruned.
 | `set_items(&mut self, items: Vec<impl Into<String>>)` | Replace options and synchronize selection. |
 | `selected_items(&self) -> Vec<&str>` | Selected labels in ascending-index order. |
 | `toggle(&mut self, index: usize)` | Add or remove `index` from `selected`. |
+| `max_visible(self, rows: usize) -> Self` | Builder (0.27.1): draw at most `rows` options, windowed around the cursor, plus a dim `first-last / total` line when the list is longer. Clicks and the mouse wheel work through the window. Default: every option is drawn, so an enclosing `scrollable` sees the whole list. |
 
 ### Minimal example
 
@@ -831,6 +868,15 @@ indices are pruned.
 let mut ms = MultiSelectState::new(vec!["bold", "italic", "underline"]);
 ms.toggle(0);
 ui.multi_select(&mut ms);
+```
+
+A long list in a fixed space:
+
+<!-- slt-check: {"name": "multi_select_max_visible", "features": [], "context": "ui"} -->
+```rust
+let fonts: Vec<String> = (1..=200).map(|i| format!("font {i}")).collect();
+let mut picker = MultiSelectState::new(fonts).max_visible(8);
+ui.multi_select(&mut picker);
 ```
 
 ## TreeNode
@@ -966,8 +1012,10 @@ Modal palette with fuzzy search.
 | `open` | `bool` | Whether the modal is visible. |
 | `last_selected` | `Option<usize>` | Last confirmed command index. Consume after `response.changed`. |
 
-Command storage and its filtered-selection cache are private. Mutate commands
-through the synchronization methods below.
+Command storage, the filtered-selection cache, the selection and the list's
+scroll position are private. Mutate commands through the synchronization
+methods below. `Context::command_palette` lays out only the rows that fit on
+the screen and scrolls them to keep the selected row visible.
 
 ### Constructors
 
@@ -1076,6 +1124,14 @@ All fields are private. Use the methods below to read and mutate state.
 | `depth(&self) -> usize` | Stack size. |
 | `can_pop(&self) -> bool` | `true` when more than one screen is pushed. |
 | `reset(&mut self)` | Truncate to the root screen. |
+| `contains(&self, name: &str) -> bool` | Whether `name` is on the stack. |
+| `remove_inactive(&mut self, name: &str) -> bool`, `retain_inactive(&mut self, keep)` | Drop the saved focus of screens off the stack. |
+| `focus_state_count(&self) -> usize` | Screens with saved focus. |
+
+A screen keeps its hook slots and saved focus after it is popped. Release
+screens that will not come back with `Context::remove_screen_state` /
+`Context::retain_screen_state` (both hook slots and focus; see
+[Releasing keyed and per-screen state](../guide/02-state.md#releasing-keyed-and-per-screen-state)).
 
 ### Minimal example
 
@@ -1349,6 +1405,10 @@ ui.text(format!("{ch} Loading..."));
 Source: `src/widgets/feedback.rs`.
 
 Stack of timed toast notifications. Pass to `Context::toast` each frame.
+Durations are counted in rendered frames (ticks), so their wall-clock length
+follows the frame rate: 30 ticks is about half a second at the default 16 ms
+tick rate and three seconds at 100 ms. For a toast that lasts a fixed time,
+use `Context::notify_for(message, level, duration)`.
 
 ### Fields
 
@@ -1514,8 +1574,10 @@ Palette-grid and hex-entry color selection.
 Source: `src/widgets/commanding.rs`.
 
 All fields are private and there are no user-facing methods. `Context` owns the
-default-constructed state across frames; callers use `Context::key_chord` and
-`Context::key_chord_timeout` rather than constructing or mutating it directly.
+default-constructed state across frames; callers use `Context::key_chord`,
+`Context::key_chord_timeout` (timeout in ticks) and `Context::key_chord_within`
+(timeout in frame-clock time) rather than constructing or mutating it
+directly.
 
 ## SchedulerState
 

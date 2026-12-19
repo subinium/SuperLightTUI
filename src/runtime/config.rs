@@ -217,6 +217,9 @@ pub struct RunConfig {
     /// — *before* the process is suspended, so the shell prompt returns to a
     /// clean terminal. Resuming with `fg` re-enters the same session and forces
     /// a full redraw. This matches helix/zellij/bubbletea job-control behavior.
+    /// A `SIGTSTP` sent from outside (`kill -TSTP`) is handled the same way:
+    /// the run loop finishes the frame it is writing, then suspends, so no
+    /// frame lands on the shell's screen after the teardown.
     ///
     /// When `false`, no signal handler is installed and Ctrl+Z falls through to
     /// crossterm as a regular key event in raw mode (the pre-0.21 behavior).

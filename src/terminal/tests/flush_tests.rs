@@ -899,3 +899,146 @@ fn conservative_width_policy_repositions_after_emoji() {
         "\x1b[1;1H\u{1F600}\x1b[1;3Hab\x1b[0m"
     );
 }
+
+// ---- Synchronized output only around a non-empty frame (#513) ----
+
+const BSU: &[u8] = b"\x1b[?2026h";
+const ESU: &[u8] = b"\x1b[?2026l";
+
+fn count_seq(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+/// Flush one frame drawn by `draw` and return what it wrote.
+fn sync_frame(term: &mut Terminal, draw: impl FnOnce(&mut Buffer)) -> Vec<u8> {
+    draw(term.buffer_mut());
+    term.flush().unwrap();
+    term.take_sink_bytes()
+}
+
+#[test]
+fn issue_513_unchanged_frame_writes_no_bytes() {
+    let mut term = Terminal::with_sink(10, 2, ColorDepth::TrueColor);
+    let draw = |buf: &mut Buffer| buf.set_string(0, 0, "idle", Style::new());
+    let first = sync_frame(&mut term, draw);
+    assert!(first.starts_with(BSU), "{first:?}");
+    assert!(first.ends_with(ESU), "{first:?}");
+    assert_eq!(count_seq(&first, BSU), 1);
+    for _ in 0..3 {
+        let idle = sync_frame(&mut term, draw);
+        assert!(idle.is_empty(), "unchanged frame wrote {idle:?}");
+        assert!(!term.last_flush_changed());
+    }
+    // The next change is wrapped again.
+    let changed = sync_frame(&mut term, |buf| buf.set_string(0, 0, "busy", Style::new()));
+    assert!(
+        changed.starts_with(BSU) && changed.ends_with(ESU),
+        "{changed:?}"
+    );
+}
+
+#[test]
+fn issue_513_raw_sequence_only_change_is_wrapped() {
+    let mut term = Terminal::with_sink(10, 2, ColorDepth::TrueColor);
+    let _ = sync_frame(&mut term, |_| {});
+    let bytes = sync_frame(&mut term, |buf| {
+        buf.raw_sequence(1, 1, "\x1b]1337;X\x07".to_string());
+    });
+    assert!(bytes.starts_with(BSU), "{bytes:?}");
+    assert!(bytes.ends_with(ESU), "{bytes:?}");
+    assert_eq!(count_seq(&bytes, b"\x1b]1337;X\x07"), 1);
+    let unchanged = sync_frame(&mut term, |buf| {
+        buf.raw_sequence(1, 1, "\x1b]1337;X\x07".to_string());
+    });
+    assert!(unchanged.is_empty(), "{unchanged:?}");
+}
+
+#[test]
+fn issue_513_kitty_placement_change_is_wrapped() {
+    let mut term = Terminal::with_sink(10, 4, ColorDepth::TrueColor);
+    term.graphics_support = GraphicsEmissionSupport {
+        real_terminal: true,
+        capabilities: Capabilities::default(),
+        force_kitty: true,
+        force_sixel: false,
+        force_iterm: false,
+    };
+    let _ = sync_frame(&mut term, |_| {});
+    let place = |buf: &mut Buffer| {
+        buf.kitty_place(KittyPlacement {
+            content_hash: 7,
+            rgba: std::sync::Arc::new(vec![255; 4]),
+            src_width: 1,
+            src_height: 1,
+            x: 1,
+            y: 1,
+            cols: 1,
+            rows: 1,
+            crop_y: 0,
+            crop_h: 0,
+        });
+    };
+    let bytes = sync_frame(&mut term, place);
+    assert!(bytes.starts_with(BSU), "{bytes:?}");
+    assert!(bytes.ends_with(ESU), "{bytes:?}");
+    assert!(count_seq(&bytes, b"\x1b_G") > 0, "{bytes:?}");
+    let unchanged = sync_frame(&mut term, place);
+    assert!(unchanged.is_empty(), "{unchanged:?}");
+}
+
+#[test]
+fn issue_513_cursor_only_change_is_written_outside_the_guard() {
+    let mut term = Terminal::with_sink(10, 2, ColorDepth::TrueColor);
+    let _ = sync_frame(&mut term, |_| {});
+    let bytes = sync_frame(&mut term, |buf| buf.set_cursor_pos(3, 1, false));
+    // Show + move, as before #513; the cursor was never inside BSU/ESU.
+    assert_eq!(bytes, b"\x1b[?25h\x1b[2;4H", "{bytes:?}");
+    assert!(term.last_flush_changed());
+}
+
+#[test]
+fn issue_513_inline_reservation_is_wrapped_and_idle_frame_has_no_guard() {
+    let mut term = InlineTerminal::with_sink(20, 24, 2, 10);
+    term.current.set_string(0, 0, "inline", Style::new());
+    term.flush().unwrap();
+    let first = term.take_sink_bytes();
+    // The row reservation is part of the frame body.
+    assert!(first.starts_with(BSU), "{first:?}");
+    assert_eq!(count_seq(&first, BSU), 1);
+    assert_eq!(count_seq(&first, ESU), 1);
+    term.current.set_string(0, 0, "inline", Style::new());
+    term.flush().unwrap();
+    let idle = term.take_sink_bytes();
+    assert_eq!(count_seq(&idle, BSU), 0, "{idle:?}");
+    assert_eq!(count_seq(&idle, ESU), 0, "{idle:?}");
+}
+
+#[test]
+fn issue_513_deferred_prefix_never_leaks_into_later_writes() {
+    // Nothing written: no prefix, no end, and a later write stays bare.
+    let mut sink = Sink::capture();
+    sink.defer(BSU);
+    let body: io::Result<()> = Ok(());
+    finish_synchronized_body(&mut sink, body).unwrap();
+    sink.write_all(b"after").unwrap();
+    assert_eq!(sink.take_capture().unwrap(), b"after");
+
+    // A body that wrote and then failed is still closed.
+    sink.defer(BSU);
+    sink.write_all(b"cells").unwrap();
+    let failed: io::Result<()> = Err(io::Error::other("write failed"));
+    assert!(finish_synchronized_body(&mut sink, failed).is_err());
+    let mut expected = BSU.to_vec();
+    expected.extend_from_slice(b"cells");
+    expected.extend_from_slice(ESU);
+    assert_eq!(sink.take_capture().unwrap(), expected);
+
+    // An empty write does not open the update.
+    sink.defer(BSU);
+    sink.write_all(b"").unwrap();
+    assert!(!sink.settle_deferred());
+    assert!(sink.take_capture().unwrap().is_empty());
+}
