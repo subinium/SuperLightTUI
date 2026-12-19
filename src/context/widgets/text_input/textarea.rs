@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::event::{KeyEvent, MouseEvent};
-use crate::widgets::{TextareaNavigation, grapheme_cursor_after, word_range_at};
+use crate::widgets::{
+    TextareaNavigation, TextareaWrapCache, WrapKey, WrapRows, grapheme_cursor_after, word_range_at,
+};
 
 /// Issue #465: text position under a mouse cell, using the previous frame's
 /// layout (scroll offset, soft wrap and the caret glyph that shifted the
@@ -65,26 +67,59 @@ fn textarea_pos_at(
 pub(super) type TextareaPosAt<'a> =
     &'a dyn Fn(&TextareaState, Option<&[TextareaVLine]>, Rect, u32, u32) -> (usize, usize);
 
+/// How the calling widget soft-wraps: what the layout depends on besides
+/// the text, and the function that lays rows out.
+#[derive(Clone, Copy)]
+pub(super) struct TextareaWrap<'a> {
+    pub(super) key: WrapKey,
+    pub(super) rows: WrapRows<'a>,
+}
+
+impl TextareaWrap<'_> {
+    /// The layout of `lines`, from `cache`. `current` says the cache was
+    /// already refreshed for exactly this text (and is set), which skips
+    /// comparing the document again within one frame.
+    pub(super) fn layout<'c>(
+        &self,
+        cache: &'c mut TextareaWrapCache,
+        current: &mut bool,
+        lines: &[String],
+    ) -> &'c [TextareaVLine] {
+        if !*current {
+            cache.refresh(lines, self.key, self.rows);
+            *current = true;
+        }
+        #[cfg(test)]
+        cache.assert_describes(lines, self.rows);
+        cache.vlines()
+    }
+}
+
 /// Issue #466: customization points of [`Context::textarea_input`] used by
 /// the code editor. `textarea` passes no-op / default hooks.
 pub(super) struct TextareaInputHooks<'a> {
     /// Runs first for each unconsumed key press; `true` means the key was
     /// handled (and is consumed).
     pub(super) key: &'a mut dyn FnMut(&mut TextareaState, &KeyEvent) -> bool,
-    /// Soft-wrap layout used for Up/Down and mouse mapping.
-    pub(super) visual_lines: &'a dyn Fn(&[String]) -> Vec<TextareaVLine>,
+    /// Soft-wrap layout used for Up/Down and mouse mapping; `None` when the
+    /// widget does not wrap.
+    pub(super) wrap: Option<TextareaWrap<'a>>,
     /// Mouse cell → text position.
     pub(super) pos_at: TextareaPosAt<'a>,
-    /// Whether Tab / Shift+Tab edit (for the `changed` baseline).
+    /// Whether Tab / Shift+Tab edit.
     pub(super) edits_tab: bool,
 }
 
 /// Issue #466: what [`Context::textarea_input`] hands back to the renderer.
 pub(super) struct TextareaInput {
-    /// Lines before the batch, when the batch contained edits.
-    pub(super) pre_lines: Option<Vec<String>>,
-    /// Soft-wrap layout built while handling input, if any.
-    pub(super) vlines: Option<Vec<TextareaVLine>>,
+    /// The batch held keys or pastes that can edit the text (whether or not
+    /// they did).
+    pub(super) edit_events: bool,
+    /// The text differs from what it was before the batch.
+    pub(super) changed: bool,
+    /// `state.wrap_cache` was refreshed for `hooks.wrap` after the last edit
+    /// of the batch.
+    pub(super) layout_current: bool,
 }
 
 /// Issue #465: mouse selection for a focused `textarea`. Returns `true` when
@@ -172,18 +207,32 @@ fn current_navigation(state: &TextareaState) -> Option<TextareaNavigation> {
 }
 
 pub(super) fn visual_cursor(state: &TextareaState, vlines: &[TextareaVLine]) -> (usize, usize) {
-    if current_navigation(state).is_some_and(|nav| nav.upstream)
-        && let Some((index, line)) = vlines.iter().enumerate().find(|(index, line)| {
-            line.logical_row == state.cursor_row
-                && line.char_start + line.char_count == state.cursor_col
-                && vlines
-                    .get(index + 1)
-                    .is_some_and(|next| next.logical_row == line.logical_row)
-        })
-    {
-        return (index, line.char_count);
+    // The layout is ordered by row, so the cursor row's segments are found
+    // by bisection. Walking the layout from the top would make every frame
+    // of a wrapped widget cost the rows above the cursor.
+    let first = vlines.partition_point(|line| line.logical_row < state.cursor_row);
+    let count = vlines[first..]
+        .iter()
+        .take_while(|line| line.logical_row == state.cursor_row)
+        .count();
+    let segments = &vlines[first..first + count];
+    let col = state.cursor_col;
+    let Some((last, earlier)) = segments.split_last() else {
+        return (vlines.len().saturating_sub(1), 0);
+    };
+    if col > last.char_start + last.char_count {
+        return (vlines.len().saturating_sub(1), 0);
     }
-    textarea_logical_to_visual(vlines, state.cursor_row, state.cursor_col)
+    if current_navigation(state).is_some_and(|nav| nav.upstream)
+        && let Some((index, line)) = earlier
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.char_start + line.char_count == col)
+    {
+        return (first + index, line.char_count);
+    }
+    let (index, visual_col) = textarea_logical_to_visual(segments, state.cursor_row, col);
+    (first + index, visual_col)
 }
 
 fn navigate_visual(state: &mut TextareaState, vlines: &[TextareaVLine], down: bool) {
@@ -288,11 +337,10 @@ impl Context {
     ) -> TextareaInput {
         let TextareaInputHooks {
             key: key_hook,
-            visual_lines: build_vlines,
+            wrap,
             pos_at,
             edits_tab,
         } = hooks;
-        let wrapping = state.wrap_width.is_some();
         if state.navigation.is_some_and(|nav| {
             nav.row != state.cursor_row
                 || nav.col != state.cursor_col
@@ -300,9 +348,7 @@ impl Context {
         }) {
             state.navigation = None;
         }
-        // Only editing batches need a baseline for exact net-result changed
-        // semantics. Idle and navigation frames never clone the document.
-        let pre_lines = (focused
+        let edit_events = focused
             && self.events.iter().enumerate().any(|(i, event)| {
                 !self.consumed[i]
                     && match event {
@@ -318,11 +364,22 @@ impl Context {
                         }
                         _ => false,
                     }
-            }))
-        .then(|| state.lines.clone());
-        let mut vlines = None;
+            });
+        // The soft-wrap layout is read from the cache and refreshed at most
+        // once per run of events that leave the text alone, so pointer
+        // motion and Up / Down never lay the document out again.
+        let mut wrap_cache = std::mem::take(&mut state.wrap_cache);
+        let mut layout_current = false;
+        let mut changed = false;
+        #[cfg(test)]
+        let lines_before = state.lines.clone();
 
         if focused {
+            // `changed` is the net result of the batch. The editing
+            // primitives record the rows they rewrite in `state.baseline`,
+            // so comparing against the text from before the batch costs the
+            // edited rows, not a copy of the document.
+            state.baseline.begin();
             let mut consumed_indices = Vec::new();
             let mut clipboard: Option<String> = None;
             let mut pointer_captured = false;
@@ -337,17 +394,15 @@ impl Context {
                     if !normalized.is_empty()
                         && state.replace_selection_or_insert(&normalized, false)
                     {
-                        vlines = None;
+                        layout_current = false;
                     }
                     consumed_indices.push(i);
                     continue;
                 }
                 if let Event::Mouse(mouse) = event {
                     if let Some(rect) = box_rect {
-                        let map = wrapping.then(|| {
-                            vlines
-                                .get_or_insert_with(|| build_vlines(&state.lines))
-                                .as_slice()
+                        let map = wrap.map(|wrap| {
+                            wrap.layout(&mut wrap_cache, &mut layout_current, &state.lines)
                         });
                         if textarea_pointer(state, mouse, rect, map, pos_at, self.frame_instant) {
                             consumed_indices.push(i);
@@ -366,12 +421,12 @@ impl Context {
                     key.code,
                     KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete
                 ) {
-                    vlines = None;
+                    layout_current = false;
                 }
                 // Issue #466: the code editor's own keys (Tab, Enter
                 // auto-indent, ...) run before the built-in ones.
                 if key_hook(state, key) {
-                    vlines = None;
+                    layout_current = false;
                     state.navigation = None;
                     consumed_indices.push(i);
                     continue;
@@ -455,6 +510,7 @@ impl Context {
                         let line_len = grapheme_count(&state.lines[state.cursor_row]);
                         if state.cursor_col < line_len {
                             state.push_history();
+                            state.touch_rows(state.cursor_row..state.cursor_row + 1);
                             let cut = byte_index_for_grapheme(
                                 &state.lines[state.cursor_row],
                                 state.cursor_col,
@@ -510,6 +566,7 @@ impl Context {
                             state.push_history();
                         }
                         if state.cursor_col > 0 {
+                            state.touch_rows(state.cursor_row..state.cursor_row + 1);
                             let start = byte_index_for_grapheme(
                                 &state.lines[state.cursor_row],
                                 state.cursor_col - 1,
@@ -522,6 +579,7 @@ impl Context {
                             state.cursor_col =
                                 grapheme_cursor_after(&state.lines[state.cursor_row], start);
                         } else if state.cursor_row > 0 {
+                            state.touch_rows(state.cursor_row - 1..state.cursor_row + 1);
                             let current = state.lines.remove(state.cursor_row);
                             state.cursor_row -= 1;
                             let edge = state.lines[state.cursor_row].len();
@@ -554,8 +612,9 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Up => {
-                        if wrapping {
-                            let map = vlines.get_or_insert_with(|| build_vlines(&state.lines));
+                        if let Some(wrap) = wrap {
+                            let map =
+                                wrap.layout(&mut wrap_cache, &mut layout_current, &state.lines);
                             navigate_visual(state, map, false);
                         } else if state.cursor_row > 0 {
                             state.cursor_row -= 1;
@@ -567,8 +626,9 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Down => {
-                        if wrapping {
-                            let map = vlines.get_or_insert_with(|| build_vlines(&state.lines));
+                        if let Some(wrap) = wrap {
+                            let map =
+                                wrap.layout(&mut wrap_cache, &mut layout_current, &state.lines);
                             navigate_visual(state, map, true);
                         } else if state.cursor_row + 1 < state.lines.len() {
                             state.cursor_row += 1;
@@ -592,6 +652,7 @@ impl Context {
                             state.push_history();
                         }
                         if state.cursor_col < line_len {
+                            state.touch_rows(state.cursor_row..state.cursor_row + 1);
                             let start = byte_index_for_grapheme(
                                 &state.lines[state.cursor_row],
                                 state.cursor_col,
@@ -604,6 +665,7 @@ impl Context {
                             state.cursor_col =
                                 grapheme_cursor_after(&state.lines[state.cursor_row], start);
                         } else if state.cursor_row + 1 < state.lines.len() {
+                            state.touch_rows(state.cursor_row..state.cursor_row + 2);
                             let next = state.lines.remove(state.cursor_row + 1);
                             let edge = state.lines[state.cursor_row].len();
                             state.lines[state.cursor_row].push_str(&next);
@@ -636,6 +698,7 @@ impl Context {
                     state.navigation = None;
                 }
             }
+            changed = state.baseline.finish(&state.lines);
             self.consume_indices(consumed_indices);
             if let Some(text) = clipboard {
                 self.copy_to_clipboard(text);
@@ -646,6 +709,10 @@ impl Context {
         } else {
             state.pointer.dragging = false;
         }
+        // Catches an editing primitive that forgets to announce its rows.
+        #[cfg(test)]
+        assert_net_change(changed, &lines_before, &state.lines);
+        state.wrap_cache = wrap_cache;
         let mut chords = crate::runtime::CHORD_HISTORY | crate::runtime::CHORD_KILL_LINE;
         if !state.ctrl_a_disabled {
             chords |= crate::runtime::CHORD_SELECT_ALL;
@@ -654,7 +721,11 @@ impl Context {
             chords |= crate::runtime::CHORD_COPY_CUT;
         }
         self.set_focus_slot_chords(focus_slot, chords);
-        TextareaInput { pre_lines, vlines }
+        TextareaInput {
+            edit_events,
+            changed,
+            layout_current,
+        }
     }
 
     ///
@@ -704,27 +775,29 @@ impl Context {
 
         let mut no_key_hook = |_: &mut TextareaState, _: &KeyEvent| false;
         let build_vlines = |lines: &[String]| textarea_build_visual_lines(lines, wrap_w);
-        let TextareaInput { pre_lines, vlines } = self.textarea_input(
+        let wrap = wrapping.then_some(TextareaWrap {
+            key: WrapKey::new(wrap_w, 0),
+            rows: &build_vlines,
+        });
+        let input = self.textarea_input(
             state,
             focused,
             focus_slot,
             box_rect,
             TextareaInputHooks {
                 key: &mut no_key_hook,
-                visual_lines: &build_vlines,
+                wrap,
                 pos_at: &textarea_pos_at,
                 edits_tab: false,
             },
         );
 
-        // Issue #415: reuse last frame's soft-wrap layout while the document
-        // and width are unchanged instead of re-wrapping it every frame.
+        // Issue #415: reuse the soft-wrap layout while the document and
+        // width are unchanged instead of re-wrapping it every frame.
         let mut wrap_cache = std::mem::take(&mut state.wrap_cache);
-        let vlines = match (&vlines, wrapping) {
-            (_, false) => None,
-            (Some(map), true) => Some(map.as_slice()),
-            (None, true) => Some(wrap_cache.visual_lines(&state.lines, wrap_w)),
-        };
+        let mut layout_current = input.layout_current;
+        let vlines =
+            wrap.map(|wrap| wrap.layout(&mut wrap_cache, &mut layout_current, &state.lines));
         let (cursor_vrow, cursor_vcol) = vlines
             .map_or((state.cursor_row, state.cursor_col), |map| {
                 visual_cursor(state, map)
@@ -853,7 +926,7 @@ impl Context {
         self.rollback.last_text_idx = None;
         state.wrap_cache = wrap_cache;
 
-        response.changed = pre_lines.is_some_and(|before| state.lines != before) || a11y_changed;
+        response.changed = input.changed || a11y_changed;
         if let Some(begin) = a11y {
             self.a11y_end_textarea(begin, state);
         }

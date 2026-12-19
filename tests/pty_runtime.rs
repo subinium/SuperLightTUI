@@ -2,8 +2,8 @@
 //!
 //! Spawns this test binary as a PTY child to check panic recovery in inline
 //! and fullscreen modes, inline mouse viewports, zero-size terminals, async
-//! idle ticks and cancellation, and native Tab / Ctrl+C responsiveness
-//! while navigation input is queued.
+//! idle ticks and cancellation, native Tab / Ctrl+C responsiveness while
+//! navigation input is queued, and the `handle_ctrl_c(false)` opt-out.
 
 #![cfg(all(unix, feature = "async"))]
 
@@ -22,9 +22,13 @@ fn runtime_pty_child() {
         let closed = status.with_extension("closed");
         let navigated = Arc::new(AtomicBool::new(false));
         let edited = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let timed_out = Arc::new(AtomicBool::new(false));
         let (seen, edits) = (navigated.clone(), edited.clone());
+        let (frame_count, watchdog) = (frames.clone(), timed_out.clone());
         let start = Instant::now();
         let draw = move |ui: &mut slt::Context| {
+            frame_count.fetch_add(1, Ordering::Release);
             let fields = ui.use_state(|| {
                 std::rc::Rc::new(std::cell::RefCell::new([
                     slt::TextInputState::new(),
@@ -50,7 +54,9 @@ fn runtime_pty_child() {
             )
             .unwrap();
             std::fs::rename(&temporary, &status).unwrap();
+            // Failure bound only: the driver rejects a run that ends here.
             if start.elapsed() > Duration::from_secs(5) {
+                watchdog.store(true, Ordering::Release);
                 ui.quit();
             }
         };
@@ -90,7 +96,11 @@ fn runtime_pty_child() {
                 }
             });
         }
-        println!("SLT_RESULT pending=true");
+        println!(
+            "SLT_RESULT pending=true frames={} watchdog={}",
+            frames.load(Ordering::Acquire),
+            timed_out.load(Ordering::Acquire)
+        );
         return;
     }
     if case.starts_with("focus_scroll") {
@@ -127,6 +137,30 @@ fn runtime_pty_child() {
         assert_eq!(form.fields[9].input.value, "ZFIELD_09");
         assert_eq!(form.fields[0].input.value, "FIELD_00");
         println!("SLT_RESULT focus_scroll=true");
+        return;
+    }
+    if case == "ctrl_c_opt_out" {
+        // #238: with the built-in exit switched off, Ctrl+C must reach the
+        // frame closure as an ordinary key, and the app's own `quit()` must
+        // still end the run.
+        let start = Instant::now();
+        let mut delivered = false;
+        let config = RunConfig::default()
+            .handle_ctrl_c(false)
+            .handle_suspend(false);
+        slt::run_with(config, |ui| {
+            ui.text("READY");
+            if ui.key_mod('c', slt::KeyModifiers::CONTROL) {
+                delivered = true;
+                ui.quit();
+            }
+            // Failure bound only: the driver rejects a run that ends here.
+            if start.elapsed() >= Duration::from_secs(5) {
+                ui.quit();
+            }
+        })
+        .unwrap();
+        println!("SLT_RESULT ctrl_c_delivered={delivered}");
         return;
     }
     if case == "default_inline" || case == "default_static" {
@@ -172,7 +206,15 @@ fn runtime_pty_child() {
                 } else if ui.button("ACT").clicked {
                     clicks += 1;
                 }
-                if start.elapsed() >= Duration::from_millis(500) {
+                // The mouse cases end on the key the driver sends right after
+                // its click, so the click is never raced against a timer; the
+                // deadline only bounds a run whose input never arrives.
+                let done = if case == "boundary" {
+                    start.elapsed() >= Duration::from_millis(500)
+                } else {
+                    ui.key('q') || start.elapsed() >= Duration::from_secs(5)
+                };
+                if done {
                     ui.quit();
                 }
             },
@@ -196,13 +238,18 @@ fn runtime_pty_child() {
         let config = RunConfig::default()
             .mouse(true)
             .handle_suspend(false)
+            // Far beyond the test: an idle loop renders exactly one frame
+            // however slowly this process is scheduled, and cancellation has
+            // to interrupt the wait instead of riding the next tick.
             .tick_rate(if case == "idle" {
-                Duration::from_secs(1)
+                Duration::from_secs(60)
             } else {
                 Duration::from_millis(16)
             });
+        let outcome_frame = Arc::new(AtomicUsize::new(0));
+        let shown = outcome_frame.clone();
         let run = slt::run_async_with::<u8>(config, move |ui, messages| {
-            frame_count.fetch_add(1, Ordering::Relaxed);
+            let frame = frame_count.fetch_add(1, Ordering::Relaxed) + 1;
             received.fetch_add(messages.len(), Ordering::Relaxed);
             if background {
                 if task.is_none() {
@@ -212,6 +259,7 @@ fn runtime_pty_child() {
                 }
                 if let Some(TaskOutcome::Panicked(_)) = ui.poll_outcome(task.as_ref().unwrap()) {
                     panicked.store(true, Ordering::Relaxed);
+                    let _ = shown.compare_exchange(0, frame, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
             ui.text(if panicked.load(Ordering::Relaxed) {
@@ -227,7 +275,30 @@ fn runtime_pty_child() {
         if case == "zero_closed" {
             run.join().await.unwrap();
         } else {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            // Cancel once the state the driver asserts on exists, not after a
+            // fixed sleep it would have to beat. The deadline is a failure
+            // bound: on expiry the driver's assertions report what is missing.
+            let ready = || match case.as_str() {
+                // The message is delivered by the first frame after the resize.
+                "zero" => Some(delivered.load(Ordering::Relaxed) > 0),
+                // A frame after the one that saw the outcome proves that one
+                // was flushed with `PANIC_OUTCOME` on screen.
+                "background" => {
+                    let seen = outcome_frame.load(Ordering::Relaxed);
+                    Some(seen > 0 && frames.load(Ordering::Relaxed) > seen)
+                }
+                _ => None,
+            };
+            if ready().is_some() {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while ready() == Some(false) && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                // `idle`: long enough for a stray second frame to show up,
+                // far shorter than the tick.
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
             run.cancel_and_join().await.unwrap();
         }
         println!(
@@ -294,6 +365,11 @@ fn native_tab_reveals_modal_fields_before_editing() {
 #[test]
 fn queued_navigation_keeps_native_ctrl_c_responsive() {
     verify("pending_ctrl_c");
+}
+
+#[test]
+fn ctrl_c_opt_out_delivers_the_key_and_lets_the_app_quit() {
+    verify("ctrl_c_opt_out");
 }
 
 #[test]

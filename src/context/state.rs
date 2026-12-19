@@ -511,10 +511,13 @@ impl Response {
     /// Equivalent to calling [`Context::tooltip`] immediately after the
     /// widget, but composes cleanly with the chained `Response` style:
     ///
-    /// ```ignore
+    /// ```
+    /// # fn save() {}
+    /// # slt::TestBackend::new(40, 4).render(|ui| {
     /// if ui.button("Save").on_hover(ui, "Saves the file").clicked {
     ///     save();
     /// }
+    /// # });
     /// ```
     ///
     /// `text` is wrapped at 38 columns and rendered in an overlay panel
@@ -557,12 +560,14 @@ impl Response {
     /// For simple text tooltips, prefer [`Response::on_hover`] which
     /// auto-positions the tooltip under the widget.
     ///
-    /// ```ignore
-    /// ui.button("Help").on_hover_ui(ui, |ui| {
+    /// ```
+    /// # slt::TestBackend::new(40, 4).render(|ui| {
+    /// let _ = ui.button("Help").on_hover_ui(ui, |ui| {
     ///     let _ = ui.overlay(|ui| {
     ///         ui.text("Custom tooltip body");
     ///     });
     /// });
+    /// # });
     /// ```
     #[expect(
         clippy::return_self_not_must_use,
@@ -582,8 +587,11 @@ impl Response {
     /// (e.g. queue a toast); ignore the argument with `|_|` if you only need to
     /// mutate application state.
     ///
-    /// ```ignore
-    /// ui.button("Save").on_click(ui, |_| save());
+    /// ```
+    /// # fn save() {}
+    /// # slt::TestBackend::new(40, 4).render(|ui| {
+    /// let _ = ui.button("Save").on_click(ui, |_| save());
+    /// # });
     /// ```
     #[expect(
         clippy::return_self_not_must_use,

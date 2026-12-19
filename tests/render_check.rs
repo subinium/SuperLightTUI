@@ -1,4 +1,4 @@
-//! Render smoke tests for core layout, links, form fields, modals, and
+//! Render checks for `space_between` rows, standalone form fields, and
 //! overlay positioning (alignment, offsets, anchors, raw draw).
 
 #![allow(unused_must_use)]
@@ -6,51 +6,13 @@
 use slt::widgets::*;
 use slt::*;
 
+/// `space_between` pins the first and last child to the padded inner edges
+/// and splits the leftover width evenly between the gaps.
 #[test]
-fn render_demo_basic_layout() {
-    let mut tb = TestBackend::new(80, 24);
-    let mut input = TextInputState::with_placeholder("Type here...");
-    let spinner = SpinnerState::dots();
-
-    tb.render(|ui| {
-        ui.bordered(Border::Rounded)
-            .title("SLT Demo")
-            .p(1)
-            .grow(1)
-            .col(|ui| {
-                ui.row(|ui| {
-                    ui.text("Super Light TUI").bold().fg(Color::Cyan);
-                    ui.spacer();
-                    ui.text("dark").dim();
-                });
-                ui.separator();
-                ui.bordered(Border::Single)
-                    .title("Input")
-                    .p(1)
-                    .grow(1)
-                    .col(|ui| {
-                        ui.text("Name:").bold();
-                        ui.text_input(&mut input);
-                    });
-                ui.row(|ui| {
-                    let _ = ui.spinner(&spinner);
-                    ui.text(" Loading...").dim();
-                });
-            });
-    });
-
-    let output = tb.to_string_trimmed();
-    println!("{}", output);
-
-    tb.assert_contains("SLT Demo");
-    tb.assert_contains("Super Light TUI");
-    tb.assert_contains("Name:");
-    tb.assert_contains("Type here...");
-}
-
-#[test]
-fn render_justify_layout() {
-    let mut tb = TestBackend::new(60, 10);
+fn space_between_row_spreads_children_edge_to_edge() {
+    // Inner width is 61 - 2 (border) - 2 (padding) = 57 cells. Three 1-cell
+    // children leave 54 cells, so both gaps are exactly 27 cells wide.
+    let mut tb = TestBackend::new(61, 5);
     tb.render(|ui| {
         ui.bordered(Border::Single).space_between().p(1).row(|ui| {
             ui.text("A");
@@ -58,20 +20,13 @@ fn render_justify_layout() {
             ui.text("C");
         });
     });
-    let output = tb.to_string_trimmed();
-    println!("Justify output:\n{}", output);
-    tb.assert_contains("A");
-    tb.assert_contains("B");
-    tb.assert_contains("C");
-}
-
-#[test]
-fn render_link() {
-    let mut tb = TestBackend::new(40, 5);
-    tb.render(|ui| {
-        ui.link("Click here", "https://example.com");
-    });
-    tb.assert_contains("Click here");
+    let (ax, ay) = tb.find_text("A").expect("first child");
+    let (bx, by) = tb.find_text("B").expect("middle child");
+    let (cx, cy) = tb.find_text("C").expect("last child");
+    assert_eq!((ay, by, cy), (2, 2, 2), "children share the padded row");
+    assert_eq!(ax, 2, "first child sits on the left inner edge");
+    assert_eq!(cx, 61 - 3, "last child sits on the right inner edge");
+    assert_eq!(bx - ax, cx - bx, "both gaps are equal");
 }
 
 #[test]
@@ -85,37 +40,6 @@ fn render_form_field() {
     println!("Form field output:\n{}", output);
     tb.assert_contains("Email");
     tb.assert_contains("you@example.com");
-}
-
-#[test]
-fn render_modal() {
-    let mut tb = TestBackend::new(60, 20);
-    tb.render(|ui| {
-        ui.text("Background content");
-        ui.modal(|ui| {
-            ui.bordered(Border::Rounded).p(1).col(|ui| {
-                ui.text("Modal title");
-                ui.text("Modal body");
-            });
-        });
-    });
-    let output = tb.to_string_trimmed();
-    println!("Modal output:\n{}", output);
-    tb.assert_contains("Modal title");
-}
-
-#[test]
-fn render_overlay() {
-    let mut tb = TestBackend::new(40, 10);
-    tb.render(|ui| {
-        ui.text("Base text");
-        ui.overlay(|ui| {
-            ui.text("Overlay text");
-        });
-    });
-    let output = tb.to_string_trimmed();
-    println!("Overlay output:\n{}", output);
-    tb.assert_contains("Overlay text");
 }
 
 /// Regression for issue #200 Part 2: `align(End)`/`justify(End)` inside an

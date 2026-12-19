@@ -10,7 +10,7 @@
 //!   (`false`, RataTUI parity).
 
 use slt::keymap::WidgetKeyHelp;
-use slt::{EventBuilder, KeyCode, KeyModifiers, PublishedKeymap, RunConfig, TestBackend};
+use slt::{PublishedKeymap, RunConfig, TestBackend};
 
 // ─── #233: static_log ──────────────────────────────────────────────────
 
@@ -326,79 +326,24 @@ fn widget_key_help_overlay_renders_user_bindings_when_open() {
 }
 
 // ─── #238: Ctrl+C opt-out ──────────────────────────────────────────────
-
-#[test]
-fn run_config_default_handles_ctrl_c() {
-    let cfg = RunConfig::default();
-    assert!(cfg.handle_ctrl_c, "default must preserve v0.19 behavior");
-}
-
-#[test]
-fn run_config_builder_disables_ctrl_c() {
-    let cfg = RunConfig::default().handle_ctrl_c(false);
-    assert!(!cfg.handle_ctrl_c);
-}
+//
+// The Ctrl+C guard lives in the native event poller, which `TestBackend`
+// bypasses, so the delivery side of the opt-out is covered through a real PTY
+// in `tests/pty_runtime.rs`. Only the configuration surface is checked here.
 
 #[test]
 fn run_config_handle_ctrl_c_round_trip() {
-    let cfg = RunConfig::default()
-        .handle_ctrl_c(false)
-        .handle_ctrl_c(true);
-    assert!(cfg.handle_ctrl_c);
-}
+    let cfg = RunConfig::default();
+    assert!(cfg.handle_ctrl_c, "Ctrl+C exits the loop by default");
 
-// Integration-level test for the event flow: when handle_ctrl_c=false the
-// frame closure is supposed to observe Ctrl+C as `KeyCode::Char('c')` +
-// CONTROL modifier. We exercise this through `TestBackend::run_with_events`,
-// which feeds events directly to the kernel without going through the
-// `poll_events` Ctrl+C guard. This is the same code path the documented
-// opt-out unblocks.
-#[test]
-fn ctrl_c_opt_out_delivers_event_to_closure() {
-    let mut tb = TestBackend::new(40, 4);
-    let events = EventBuilder::new()
-        .key_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
-        .build();
-    let mut observed = false;
-    tb.run_with_events(events, |ui| {
-        if ui.key_mod('c', KeyModifiers::CONTROL) {
-            observed = true;
-        }
-    });
-    assert!(
-        observed,
-        "frame closure should see Ctrl+C as a normal key event"
-    );
-}
+    let cfg = cfg.handle_ctrl_c(false);
+    assert!(!cfg.handle_ctrl_c);
 
-#[test]
-fn ctrl_c_opt_out_then_quit_works() {
-    let mut tb = TestBackend::new(40, 4);
-    let events = EventBuilder::new()
-        .key_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
-        .build();
-    let mut quit_called = false;
-    tb.run_with_events(events, |ui| {
-        if ui.key_mod('c', KeyModifiers::CONTROL) {
-            ui.quit();
-            quit_called = true;
-        }
-    });
-    assert!(quit_called);
-}
-
-// ─── poll_events flag plumbing (smoke test on the gating logic) ────────
-//
-// The `poll_events` function is `#[cfg(feature = "crossterm")]` and private,
-// so we cannot call it directly. Instead, exercise the public API surface
-// to confirm `RunConfig::handle_ctrl_c` is wired through every entry point.
-
-#[test]
-fn run_config_clones_handle_ctrl_c_through_chain() {
-    // Builders must be chainable without losing the flag.
-    let cfg = RunConfig::default()
+    // Unrelated builders must not reset the flag.
+    let cfg = cfg
         .tick_rate(std::time::Duration::from_millis(8))
-        .handle_ctrl_c(false)
         .max_fps(120);
     assert!(!cfg.handle_ctrl_c);
+
+    assert!(cfg.handle_ctrl_c(true).handle_ctrl_c);
 }

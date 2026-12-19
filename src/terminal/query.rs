@@ -38,18 +38,145 @@ impl<Fd: rustix::fd::AsFd> Drop for NonblockingFdGuard<'_, Fd> {
     }
 }
 
+/// Raw-mode bookkeeping for terminal queries.
+///
+/// A reply can be read byte by byte, and stays off the screen, only in raw
+/// mode. Inside a session that is already the case. A query made before
+/// `run` (where `detect_color_scheme` belongs) finds the terminal in
+/// canonical mode: the reply would be echoed, stay unread behind the line
+/// discipline, and reach the application later as key presses. Such a query
+/// borrows raw mode and gives it back when it ends.
+///
+/// Holders are counted so nested and overlapping queries share one borrow and
+/// only the last one to finish restores the previous mode.
+#[cfg(feature = "crossterm")]
+pub(super) struct QueryRawModeState {
+    holders: usize,
+    /// Raw mode was off before the first holder and is turned off again by
+    /// the last one.
+    borrowed: bool,
+}
+
+#[cfg(feature = "crossterm")]
+impl QueryRawModeState {
+    pub(super) const fn new() -> Self {
+        Self {
+            holders: 0,
+            borrowed: false,
+        }
+    }
+
+    /// Register one holder, enabling raw mode for the first one when it is
+    /// off. Returns `false`, registering nothing, when raw mode is off and
+    /// cannot be enabled: the query must not be sent then.
+    pub(super) fn acquire(
+        &mut self,
+        is_enabled: impl FnOnce() -> io::Result<bool>,
+        enable: impl FnOnce() -> io::Result<()>,
+    ) -> bool {
+        if self.holders == 0 {
+            match is_enabled() {
+                Ok(true) => self.borrowed = false,
+                Ok(false) if enable().is_ok() => self.borrowed = true,
+                _ => return false,
+            }
+        }
+        self.holders += 1;
+        true
+    }
+
+    /// Drop one holder; the last one turns a borrowed raw mode off again.
+    pub(super) fn release(&mut self, disable: impl FnOnce()) {
+        self.holders = self.holders.saturating_sub(1);
+        if self.holders == 0 && std::mem::take(&mut self.borrowed) {
+            disable();
+        }
+    }
+
+    /// Put a starting session in raw mode and report whether the session
+    /// owns it, that is, has to turn it off when it ends.
+    ///
+    /// A query on another thread may be borrowing raw mode at this moment.
+    /// The session then takes the borrow over: left with the query, raw mode
+    /// would be switched off under the running session as soon as the query
+    /// finished.
+    pub(super) fn enter_session(
+        &mut self,
+        is_enabled: impl FnOnce() -> io::Result<bool>,
+        enable: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if std::mem::take(&mut self.borrowed) {
+            return Ok(true);
+        }
+        if is_enabled()? {
+            return Ok(false);
+        }
+        enable()?;
+        Ok(true)
+    }
+}
+
+/// Raw mode for a starting session; see [`QueryRawModeState::enter_session`].
+///
+/// The check and the switch happen under the lock the queries use, so a query
+/// cannot borrow raw mode between the two and then take it away again.
+#[cfg(feature = "crossterm")]
+pub(super) fn enter_session_raw_mode() -> io::Result<bool> {
+    QUERY_RAW_MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .enter_session(terminal::is_raw_mode_enabled, terminal::enable_raw_mode)
+}
+
+#[cfg(feature = "crossterm")]
+static QUERY_RAW_MODE: std::sync::Mutex<QueryRawModeState> =
+    std::sync::Mutex::new(QueryRawModeState::new());
+
+/// Keeps the terminal in raw mode while a query waits for its reply, and
+/// restores the previous mode on drop (see [`QueryRawModeState`]).
+#[cfg(feature = "crossterm")]
+pub(super) struct QueryRawMode(());
+
+#[cfg(feature = "crossterm")]
+impl QueryRawMode {
+    /// `None` when raw mode is off and cannot be enabled.
+    pub(super) fn acquire() -> Option<Self> {
+        QUERY_RAW_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acquire(terminal::is_raw_mode_enabled, terminal::enable_raw_mode)
+            .then_some(Self(()))
+    }
+}
+
+#[cfg(feature = "crossterm")]
+impl Drop for QueryRawMode {
+    fn drop(&mut self) {
+        QUERY_RAW_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(|| {
+                let _ = terminal::disable_raw_mode();
+            });
+    }
+}
+
 /// Read one terminal reply from raw stdin, hard-bounded by `timeout`, stopping
 /// early once `is_complete` recognizes a full reply (or at the 4096-byte cap).
 ///
-/// The read happens synchronously on the calling thread. Unix temporarily sets
-/// `O_NONBLOCK` on stdin. Other platforms conservatively skip byte queries
-/// instead of consuming native console records. No reader survives a deadline.
+/// The read happens synchronously on the calling thread, in raw mode: when
+/// the terminal is not in raw mode already it is switched for the duration of
+/// the query and switched back afterwards. Returns `None` without sending the
+/// request when that is not possible. Unix temporarily sets `O_NONBLOCK` on
+/// stdin. Other platforms conservatively skip byte queries instead of
+/// consuming native console records. No reader survives a deadline.
 #[cfg(feature = "crossterm")]
 pub(super) fn read_stdin_reply(
     request: &str,
     timeout: Duration,
     is_complete: impl FnMut(&[u8]) -> bool,
 ) -> Option<String> {
+    let _raw_mode = QueryRawMode::acquire()?;
     crate::event::reply::query(request, timeout, is_complete)
 }
 

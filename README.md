@@ -179,7 +179,7 @@ See [the migration guide](docs/reference/migration.md) for the coordinate and ti
 
 ```toml
 [dependencies]
-superlighttui = { version = "0.26.2", features = ["async", "image"] }
+superlighttui = { version = "0.27.0", features = ["async", "image"] }
 ```
 
 | Feature | What it adds |
@@ -305,7 +305,7 @@ The [Docs Index] lists every page.
 | 7 | [Animation Guide] | Tween, spring, keyframes, sequence, stagger |
 | 8 | [Testing Guide] | `TestBackend`, `EventBuilder`, multi-frame tests, snapshots |
 | 9 | [Runtime Modes Guide] | `run` vs `run_inline` vs `run_static`, `RunConfig`, driving `frame()` |
-| 10 | [Browser Guide] | The `slt-wasm` browser runtime (deferred in 0.26; latest published `slt-wasm` is 0.25.0) |
+| 10 | [Browser Guide] | The `slt-wasm` browser runtime (deferred since 0.26; latest published `slt-wasm` is 0.25.0) |
 | 11 | [Terminal Compatibility] | Terminal/multiplexer/SSH support matrix, env vars, fallbacks |
 
 Coming from another stack: [Web Developers Guide] (HTML/CSS/React → SLT) and

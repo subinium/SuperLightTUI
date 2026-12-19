@@ -1,48 +1,27 @@
 //! Tests for the zero-dep frame-clock scheduler (issue #248).
 //!
-//! Time is advanced with short real sleeps because `run_frame_kernel` does not
-//! advance `diagnostics.tick`, so the scheduler is deliberately wall-clock
-//! driven (an [`Instant`](std::time::Instant) sampled once at frame start). The
-//! pure interval arithmetic is proptested separately, without sleeps, via
+//! The scheduler reads one instant per frame, and `TestBackend::advance_time`
+//! pins that instant, so every deadline here is hit exactly: no test sleeps
+//! or depends on how long a frame takes. The basic fire / repeat / quiet
+//! sequence lives in `tests/frame_clock_scheduler.rs`; this file covers
+//! cancellation, window restarts, elapsed time, slot GC and overflow. The
+//! pure interval arithmetic is proptested via
 //! [`crate::widgets::intervals_elapsed`].
 
 use crate::EventBuilder;
 use crate::test_utils::TestBackend;
 use std::time::Duration;
 
-fn sleep(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
+/// A backend whose frame clock is frozen, so time moves only through
+/// [`advance`].
+fn frozen_backend(width: u32, height: u32) -> TestBackend {
+    let mut tb = TestBackend::new(width, height);
+    tb.advance_time(Duration::ZERO).unwrap();
+    tb
 }
 
-#[test]
-fn schedule_fires_once_after_deadline() {
-    let mut tb = TestBackend::new(20, 3);
-    let dur = Duration::from_millis(20);
-
-    // Frame 1: arm the timer; not yet fired.
-    let mut fired = false;
-    tb.render(|ui| {
-        fired = ui.schedule("t", dur);
-    });
-    assert!(!fired, "must not fire on the arming frame");
-
-    sleep(30);
-
-    // Frame 2: deadline passed -> fires exactly once.
-    tb.render(|ui| {
-        fired = ui.schedule("t", dur);
-        if fired {
-            ui.text("done");
-        }
-    });
-    assert!(fired, "must fire on the first frame after the deadline");
-    tb.assert_contains("done");
-
-    // Frame 3: one-shot -> never fires again.
-    tb.render(|ui| {
-        fired = ui.schedule("t", dur);
-    });
-    assert!(!fired, "one-shot must not fire a second time");
+fn advance(tb: &mut TestBackend, ms: u64) {
+    tb.advance_time(Duration::from_millis(ms)).unwrap();
 }
 
 #[test]
@@ -63,104 +42,75 @@ fn schedule_not_fired_before_deadline() {
 
 #[test]
 fn cancel_rearms() {
-    let mut tb = TestBackend::new(20, 3);
+    let mut tb = frozen_backend(20, 3);
     let dur = Duration::from_millis(15);
+    let poll = |tb: &mut TestBackend| {
+        let mut fired = false;
+        tb.render(|ui| fired = ui.schedule("t", dur));
+        fired
+    };
 
-    tb.render(|ui| {
-        ui.schedule("t", dur);
-    });
-    sleep(25);
-    let mut fired = false;
-    tb.render(|ui| {
-        fired = ui.schedule("t", dur);
-    });
-    assert!(fired, "first arming should fire");
+    assert!(!poll(&mut tb), "must not fire on the arming frame");
+    advance(&mut tb, 15);
+    assert!(poll(&mut tb), "first arming should fire at its deadline");
 
-    // Cancel, then re-arm on a fresh schedule.
+    // Cancel, then re-arm in the same frame: a fresh slot whose deadline
+    // counts from this frame, not from the original arming.
     tb.render(|ui| {
         ui.cancel("t");
-        // Re-arm in the same frame: a fresh slot with a future deadline.
         assert!(!ui.schedule("t", dur), "re-armed timer is not yet due");
     });
-    sleep(25);
-    let mut refired = false;
-    tb.render(|ui| {
-        refired = ui.schedule("t", dur);
-    });
-    assert!(refired, "cancel then schedule must re-arm and fire again");
-}
-
-#[test]
-fn every_counts_intervals() {
-    let mut tb = TestBackend::new(20, 3);
-    let dur = Duration::from_millis(10);
-
-    // Frame 1: establish the baseline `last`.
-    tb.render(|ui| {
-        assert_eq!(
-            ui.every("e", dur),
-            0,
-            "no full interval yet on arming frame"
-        );
-    });
-
-    sleep(25);
-
-    // Frame 2: ~25ms -> at least 2 whole 10ms intervals (no dropped ticks).
-    let mut count = 0u32;
-    tb.render(|ui| {
-        count = ui.every("e", dur);
-    });
+    advance(&mut tb, 14);
     assert!(
-        count >= 2,
-        "expected >= 2 intervals after a 25ms gap, got {count}"
+        !poll(&mut tb),
+        "re-armed timer fired before its new deadline"
     );
-
-    // Frame 3: immediately after -> 0 (no full interval since last frame).
-    tb.render(|ui| {
-        assert_eq!(ui.every("e", dur), 0, "no new interval immediately after");
-    });
+    advance(&mut tb, 1);
+    assert!(
+        poll(&mut tb),
+        "cancel then schedule must re-arm and fire again"
+    );
+    assert!(!poll(&mut tb), "one-shot must not fire a second time");
 }
 
 #[test]
 fn debounce_typeahead() {
-    let mut tb = TestBackend::new(40, 3);
+    let mut tb = frozen_backend(40, 3);
     let dur = Duration::from_millis(30);
 
-    // Type "abc": each keystroke marks the frame dirty, resetting the window.
+    // Type "abc" 20 ms apart: each gap is inside the 30 ms window while the
+    // burst as a whole outlasts it, so only a restart per keystroke keeps the
+    // debounce quiet.
     for ch in ['a', 'b', 'c'] {
         let events = EventBuilder::new().key(ch).build();
         let mut fired = false;
         tb.run_with_events(events, |ui| {
             fired = ui.debounce("search", dur, /* dirty */ true);
+        });
+        assert!(!fired, "debounce must not fire while typing");
+        advance(&mut tb, 20);
+    }
+
+    let poll = |tb: &mut TestBackend| {
+        let mut fired = false;
+        tb.render(|ui| {
+            fired = ui.debounce("search", dur, false);
             if fired {
                 ui.text("results");
             }
         });
-        assert!(!fired, "debounce must not fire while typing");
-        // A tiny gap between keystrokes, still under the 30ms quiet window.
-        sleep(5);
-    }
+        fired
+    };
 
-    // Quiet window elapses -> fires exactly once.
-    sleep(40);
-    let mut fired = false;
-    tb.render(|ui| {
-        fired = ui.debounce("search", dur, false);
-        if fired {
-            ui.text("results");
-        }
-    });
-    assert!(fired, "debounce must fire once after the quiet window");
+    // 20 ms after the last keystroke, 60 ms after the first.
+    assert!(!poll(&mut tb), "window is measured from the last keystroke");
+    advance(&mut tb, 10);
+    assert!(poll(&mut tb), "debounce must fire once the window is quiet");
     tb.assert_contains("results");
 
-    // Subsequent quiet frame -> does not fire again until re-dirtied.
-    tb.render(|ui| {
-        assert!(
-            !ui.debounce("search", dur, false),
-            "debounce fires only once per quiet window"
-        );
-    });
+    // Still quiet: no second firing until the input is dirtied again.
+    advance(&mut tb, 100);
+    assert!(!poll(&mut tb), "debounce fires only once per quiet window");
 }
 
 #[test]
@@ -193,23 +143,22 @@ fn exclusive_cancels_stale() {
 }
 
 #[test]
-fn elapsed_reports_wallclock() {
-    let mut tb = TestBackend::new(20, 3);
+fn elapsed_reports_time_since_arming() {
+    let mut tb = frozen_backend(20, 3);
+    let mut elapsed = None;
     tb.render(|ui| {
         ui.schedule("t", Duration::from_secs(10));
+        elapsed = ui.elapsed("t");
     });
-    sleep(15);
-    let mut elapsed = None;
+    assert_eq!(elapsed, Some(Duration::ZERO));
+
+    advance(&mut tb, 15);
     tb.render(|ui| {
         // Keep the slot alive this frame so it is not GC'd before we read it.
         ui.schedule("t", Duration::from_secs(10));
         elapsed = ui.elapsed("t");
     });
-    let elapsed = elapsed.expect("elapsed should be known for a live timer");
-    assert!(
-        elapsed >= Duration::from_millis(15),
-        "elapsed {elapsed:?} should be >= 15ms"
-    );
+    assert_eq!(elapsed, Some(Duration::from_millis(15)));
 }
 
 #[test]

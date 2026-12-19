@@ -150,3 +150,28 @@ fn focus_loss_and_resize_clear_hover() {
     });
     assert!(!hovered, "resize clears hover");
 }
+
+/// The tooltip box was sized with a fixed four extra cells (border plus a
+/// padding of one) although the padding is `theme.spacing.xs()`, so the
+/// density presets clipped the text.
+#[test]
+fn tooltip_box_fits_its_text_under_every_density_preset() {
+    for theme in [
+        slt::Theme::compact(),
+        slt::Theme::comfortable(),
+        slt::Theme::spacious(),
+    ] {
+        let view = move |ui: &mut Context| {
+            ui.set_theme(theme);
+            let _ = ui.button("SAVE");
+            ui.tooltip("ABCDEFGHIJ");
+        };
+        let mut tb = TestBackend::new(60, 14)
+            .with_run_config(RunConfig::default().tooltip_delay(Duration::ZERO));
+        tb.render(view);
+        let (x, y) = find(&tb, "SAVE");
+        tb.run_with_events(EventBuilder::new().mouse_move(x, y).build(), view);
+        tb.render(view);
+        tb.assert_contains("ABCDEFGHIJ");
+    }
+}

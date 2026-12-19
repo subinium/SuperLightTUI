@@ -11,6 +11,11 @@ use slt::{Event, KeyCode, KeyModifiers, RunConfig};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+/// How long a child waits for input, a frame or cancellation before it gives
+/// up and lets its assertions report what is missing. Passing runs never get
+/// near it; it only has to stay under the driver's own 8 s deadline.
+const FAILURE_BOUND: Duration = Duration::from_secs(5);
+
 fn stdio_flags() -> (rustix::fs::OFlags, rustix::fs::OFlags) {
     (
         rustix::fs::fcntl_getfl(io::stdin()).unwrap(),
@@ -216,7 +221,7 @@ fn public_burst_child() {
                 ui.quit();
             }
         }
-        if started.elapsed() >= Duration::from_secs(2) {
+        if started.elapsed() >= FAILURE_BOUND {
             ui.quit();
         }
     };
@@ -271,8 +276,11 @@ fn async_child(case: &str) {
         let frames = Arc::new(AtomicUsize::new(0));
         let delivered = Arc::new(AtomicUsize::new(0));
         let (frame_count, event_count) = (frames.clone(), delivered.clone());
+        // The tick is far longer than the whole test, so nothing but the
+        // cancellation request itself can end the idle wait: a loop that only
+        // noticed it on the next tick would run into `FAILURE_BOUND`.
         let run =
-            slt::run_async_with::<()>(config().tick_rate(Duration::from_secs(1)), move |ui, _| {
+            slt::run_async_with::<()>(config().tick_rate(Duration::from_secs(60)), move |ui, _| {
                 assert_eq!(
                     stdio_flags(),
                     inherited_flags,
@@ -293,23 +301,22 @@ fn async_child(case: &str) {
                 ui.text("ASYNC_BURST_TEST");
             })
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+        tokio::time::timeout(FAILURE_BOUND, ready_rx)
             .await
             .unwrap()
             .unwrap();
         if partial {
-            tokio::time::timeout(Duration::from_secs(2), input_rx)
+            tokio::time::timeout(FAILURE_BOUND, input_rx)
                 .await
                 .unwrap()
                 .unwrap();
         }
+        // Let the loop settle into its idle wait before cancelling it.
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let cancel_start = Instant::now();
-        tokio::time::timeout(Duration::from_millis(500), run.cancel_and_join())
+        tokio::time::timeout(FAILURE_BOUND, run.cancel_and_join())
             .await
-            .unwrap()
+            .expect("cancellation waited for the idle tick or the unfinished paste")
             .unwrap();
-        assert!(cancel_start.elapsed() < Duration::from_millis(500));
         assert_eq!(
             stdio_flags(),
             inherited_flags,

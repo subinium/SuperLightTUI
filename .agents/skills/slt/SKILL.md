@@ -1,11 +1,11 @@
 ---
 name: slt
-description: Build Rust TUI apps with SuperLightTUI v0.26 (immediate-mode terminal UI). Use this skill when the user asks to create, modify, or debug terminal UI code in this repo, or asks "how do I X in SLT / TUI / terminal", or types Korean triggers like "터미널 UI", "TUI 만들어줘", "SLT로", "ratatui 대신". Read REFERENCES.md for feature flags and doc pointers; grep `src/context/` and `src/widgets/` before inventing any API.
+description: Build Rust TUI apps with SuperLightTUI v0.27 (immediate-mode terminal UI). Use this skill when the user asks to create, modify, or debug terminal UI code in this repo, or asks "how do I X in SLT / TUI / terminal", or types Korean triggers like "터미널 UI", "TUI 만들어줘", "SLT로", "ratatui 대신". Read REFERENCES.md for feature flags and doc pointers; grep `src/context/` and `src/widgets/` before inventing any API.
 ---
 
 # SuperLightTUI (SLT) Authoring Skill
 
-Targets SLT v0.26.0. Verify every API against `src/` before using it.
+Targets SLT v0.27.0. Verify every API against `src/` before using it.
 
 ## Two runtime rules agents get wrong
 

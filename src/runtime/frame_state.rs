@@ -267,12 +267,15 @@ pub(crate) struct DiagnosticsState {
 ///         DebugLayer::All => "showing base + overlays",
 ///         DebugLayer::TopMost => "showing topmost overlay only",
 ///         DebugLayer::BaseOnly => "showing base layer only",
+///         // `DebugLayer` may gain layers in a later release.
+///         _ => "showing a newer layer selection",
 ///     };
 ///     ui.text(label);
 /// })
 /// .unwrap();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum DebugLayer {
     /// Outline both the base tree and every active overlay/modal.
     ///

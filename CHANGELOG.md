@@ -2,6 +2,206 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-19
+
+### Highlights
+
+- **Streaming markdown no longer hangs on an unfinished string.** A fenced
+  code block that is still streaming in (`ui.text("` with the closing quote
+  not yet received) sent the keyword highlighter into a loop that grew
+  memory until the process was killed. This is the normal state of an LLM
+  response mid-stream.
+- **Text editing, markdown and large lists cost what changed, not what
+  exists.** A keystroke in a 1 MB `textarea` allocates 18 times instead of
+  20,018; an unchanged `markdown` or `streaming_markdown` frame parses
+  nothing; an open 5,000-item `select` allocates 14 times instead of 5,007.
+- **Long-running apps keep a flat heap.** Toasts, static-log lines,
+  `StaticOutput` history, markdown documents, highlighted code and prepared
+  images are bounded, and `tests/steady_state_memory.rs` fails the build if
+  any of thirteen long-running scenarios keeps growing after warm-up.
+- **Terminal queries are reliable before and after `run`.** Late probe
+  replies are no longer typed into the focused field, queries made before
+  `run` read their reply in raw mode, and Kitty's DA1 reply is recognized.
+
+### Breaking
+
+- 23 public enums and structs are now `#[non_exhaustive]`: `Capabilities`,
+  `BlitterSupport`, `Blitter`, `MouseMode`, `AsyncRunError`, `DebugLayer`,
+  `ToastLevel`, `SpinnerPreset`, `PointerShape`, `GridColumn`,
+  `TableColumn`, `PaginatorStyle`, `FilePickerScanStatus`,
+  `FilePickerScanError`, `PickerMode`, `ValidateTrigger`, `HunkAction`,
+  `HunkDecision`, `DiffLayout`, `DiffLineKind`, `CanvasError`, `TaskOutcome`
+  and `Anchor`. A `match` on one of them outside the crate needs a `_` arm,
+  and the structs can no longer be built with a struct literal outside the
+  crate. Most other public enums (`Border`, `Align`, `ColorDepth`,
+  `LoopMode`, ...) already were.
+- `KeyEvent::is_char` ignores Shift, so `is_char('G')` matches the `G` a
+  terminal reports with `SHIFT` set. Code that used `is_char` to tell a
+  shifted key from an unshifted one has to compare `modifiers` itself.
+- `grid` and `grid_columns` lay out differently: a short last row keeps the
+  column widths of the rows above, a grid with fewer children than columns
+  uses `width / cols` cells instead of stretching them, and a focusable
+  widget placed directly in a grid takes one cell instead of two.
+- A table's multi-selection and range anchor follow their data rows through
+  sorting, filtering and row edits instead of keeping their view positions.
+- The calendar's selected date stays on its own month while the view pages.
+  `selected_date()` used to report the same day number in whichever month
+  was shown.
+- `ToastState` holds at most `ToastState::MAX_MESSAGES` (64) messages and
+  drops expired ones whenever a toast is pushed, not only when `ui.toast`
+  renders.
+- `Buffer::set_char` / `set_string` drop a zero-width suffix (a variation
+  selector) that would change the display width of the grapheme before it.
+
+See `docs/reference/migration.md` ("v0.26.x → v0.27.0").
+
+### Added
+
+- `StaticOutput::with_history_limit`, `set_history_limit` and
+  `history_limit` bound how many lines `lines()` keeps. Without a limit a
+  long-running `run_static` app kept every line it ever printed.
+- `AppState::take_static_log` lets a custom loop around `slt::frame` take the
+  lines queued by `ui.static_log(..)`. Lines nobody takes are now kept up to
+  a backlog of 10,000 instead of without bound.
+- `CalendarState::set_selected_date` selects a date in any month, and
+  `CalendarState::set_time` sets the time that `with_time()` displays (it was
+  fixed at 00:00).
+- `Context::clear_markdown_cache`, `Context::clear_image_caches` and
+  `syntax::clear_highlight_cache` give the process-wide caches back at once,
+  for example when a transcript or gallery view closes.
+- `Debug` for `Tween`, `Keyframes`, `Sequence`, `Stagger`, `Spring`,
+  `SchedulerState`, `GutterOpts` and `Buffer`; `Debug`, `Clone` and
+  `PartialEq` for `HalfBlockImage`; `PartialOrd`, `Ord` and `Hash` for
+  `CalDate`.
+- `tests/steady_state_memory.rs` renders thirteen long-running scenarios and
+  fails when the live heap keeps growing after warm-up.
+
+### Changed
+
+- Unmodified `KeyMap` character bindings ignore Shift, like
+  `KeyEvent::is_char`.
+- `confirm()` only reacts to a click on the row it drew in the previous
+  frame. A click anywhere at column 0 on the frame it first appeared could
+  answer it.
+- RGB to 256-color conversion picks the nearest palette entry, including the
+  grey ramp. Dark and near-grey colors no longer collapse to the same index.
+- `Color::from_str` returns `Unknown` for an undefined bare name of three or
+  six letters instead of `InvalidHexDigit`.
+- `detect_color_scheme()`, `read_clipboard()` and `capabilities()` put the
+  terminal in raw mode for the duration of the query when called before a
+  run loop, and `capabilities()` no longer caches a probe it could not send.
+- Chart tick labels of 1e15 and above use scientific notation.
+- Image widgets read the `SLT_FORCE_*` / `SLT_DISABLE_*` overrides and the
+  host environment when a terminal session starts, not on every call. A
+  change made in the middle of a session applies from the next session on.
+- `markdown` documents, highlighted code and prepared images are evicted
+  once they have not been shown for 600 frames, and never while the current
+  frame still uses them.
+- `ThemeWatcher::poll` ignores an empty file, which is what a save in
+  progress looks like, instead of reloading the default theme for a frame.
+- `qrcode` 0.15, refreshed lockfile, and `deny.toml` checks the all-features
+  dependency graph.
+
+### Fixed
+
+- Late terminal probe replies (`CSI ? … $ y`, `CSI > … c`, the Kitty
+  graphics acknowledgement, XTGETTCAP and OSC 11 / OSC 52 replies) are
+  dropped by the input parser instead of being typed into the focused field.
+- Kitty's `CSI ? 62 ; c` device-attributes reply is recognized, so startup
+  no longer waits for the probe timeout there.
+- `run_inline` no longer fails with `WouldBlock` when Esc is pressed while
+  the startup probes run.
+- The default `SIGTSTP` action is restored when no run loop is active; after
+  the first run loop ended, `kill -TSTP` no longer stopped the process.
+- A panic restores the terminal once. The exit sequence was written by the
+  panic hook and again by the session guard.
+- A previous panic hook that starts or ends an SLT session no longer
+  deadlocks.
+- A session that starts while a query on another thread has borrowed raw
+  mode keeps raw mode when that query ends.
+- The native run loop no longer spins a core when the terminal has zero
+  columns or rows, and keeps reading input while it waits out the frame-rate
+  cap instead of sleeping through it.
+- A selection drag held past the end of a scrollable stops rendering once
+  nothing can scroll further.
+- `run_async` checks for a pending wake without entering the Tokio runtime
+  from the render thread. That check used to register a timer on the
+  application's runtime every 4 ms, which woke the runtime's thread about 450
+  times a second; it now wakes only for its own work. It also panicked the
+  render thread on a runtime built without `enable_time` or shutting down.
+- Accessible mode no longer prints "No options available." in a loop for an
+  empty select.
+- The keyword fallback highlighter no longer loops, growing memory without
+  bound, on a line with an unclosed string (see Highlights).
+- Table sorting uses a total order, so a column mixing numbers and text
+  cannot panic the sort; a stale `page` is clamped before rendering.
+- Calendar header arrows are clickable where they are drawn, and an
+  out-of-range `month` no longer panics month navigation.
+- Tab clicks land on the clicked tab and tooltips fit their text under every
+  density preset.
+- Inverted min/max constraints lay out (the maximum wins) instead of
+  panicking in `u32::clamp`; `Padding` and `Margin` totals saturate.
+- Wrapped text no longer draws past its own height.
+- A y-axis title with wide or combining graphemes, and degenerate manual y
+  ticks, keep the chart axis straight.
+- Focusable widgets placed directly in a grid take one cell each (they took
+  two and lost their focus slot), and a modal or popover inside a grid stays
+  floating.
+- `screen()` tracks navigation by `ScreenState::id()` rather than by the
+  address of the state, which could alias another state.
+- Out-of-range public fields no longer panic `scrollbar`, gutter highlights,
+  `scroll_to_current_highlight` or the color picker; a command palette or
+  hex input cursor past the end no longer swallows Backspace.
+- `ui.link(..).truncate()` truncates. The option was ignored for links.
+- Several `key_chord` calls in one frame keep their own progress, and a
+  pending prefix expires even when its call site is not rendered.
+- An accepted text-input suggestion goes through the same normalization as
+  typed text; Esc is only consumed while the suggestion popup is open; the
+  color picker's hex field ignores Ctrl/Alt chords.
+- `TestBackend::line` returns an empty line for a row outside the buffer,
+  and the link opener's child process is reaped.
+- `PtyBackend` no longer queries the real terminal on every frame.
+
+### Perf
+
+- An unchanged `markdown` frame replays the parsed document instead of
+  parsing it again, and a growing document is parsed from its last finished
+  block. `streaming_markdown` parses only the appended tail, and a fenced
+  code block shares its cached highlight instead of deep-copying it. Output
+  is cell-for-cell identical to 0.26.2 across the repository's own docs
+  rendered at three widths through every rich-text entry point.
+- Image widgets no longer hash and compare the whole image on every frame,
+  and a frame that shows more images than the cache holds no longer evicts
+  its own images (17 thumbnails were re-encoded every frame).
+- The highlight cache counts the highlighted output it keeps, not only the
+  source, against its 16 MiB budget.
+- Flushing combining-mark, Thai, ZWJ-emoji and flag clusters allocates
+  nothing (one allocation per changed cell before), truncated text allocates
+  no more than plain text, and relinking the same cells each frame reuses
+  the link storage.
+- Text editing no longer copies or re-wraps the document per frame. On a
+  1 MB, 20,000-line document a `textarea` keystroke went from 20,018
+  allocations (1.5 MB) to 18, a wrapped `code_editor` idle frame from 20 ms
+  to 56 µs, and an unfocused 64 KB `text_input` frame from 3.95 ms to 6 µs.
+- An open `select` with 5,000 items allocates 14 times per frame instead of
+  5,007, and a 5,000-entry command palette 17 instead of 5,004. Gutter
+  highlights use a binary search over sorted ranges.
+- `tree` and `directory_tree` walk the nodes in place: a 10,000-row frame
+  allocates a quarter of what it did.
+- `TableState::insert_row` and `remove_row` index and measure the edited row
+  only, and filtering or reordering no longer re-measures column widths.
+- `capabilities()` no longer calls `isatty` on every frame.
+
+### Docs
+
+- Thirty rustdoc examples that were marked `ignore` are compiled and run.
+  One of them called a method that does not exist.
+- `docs/reference/migration.md` gains a "v0.26.x → v0.27.0" section.
+- CI builds the documentation with warnings denied (stable, plus an advisory
+  docs.rs-configured nightly leg), runs weekly and on demand, and tests
+  `slt-wasm`, the comparison benchmark and the release smoke scripts.
+  Dependabot opens grouped monthly update PRs.
+
 ## [0.26.2] - 2026-12-09
 
 ### Fixed

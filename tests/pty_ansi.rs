@@ -18,17 +18,65 @@ use std::sync::Mutex;
 
 static ENV_GUARD: Mutex<()> = Mutex::new(());
 
+/// Every variable the terminal capability policy reads. `with_env_vars`
+/// clears all of them before applying a test's overrides, so the emitted bytes
+/// never depend on the shell that launched `cargo test` (a tmux pane, an SSH
+/// session, or an exported `SLT_DISABLE_*` would otherwise change the result).
+const POLICY_ENV_VARS: &[&str] = &[
+    "TERM_PROGRAM",
+    "TMUX",
+    "STY",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "MOSH_IP",
+    "SLT_FORCE_KITTY",
+    "SLT_FORCE_SIXEL",
+    "SLT_FORCE_ITERM",
+    "SLT_DISABLE_KITTY",
+    "SLT_DISABLE_SIXEL",
+    "SLT_DISABLE_ITERM",
+];
+
+/// Restores the saved environment on drop, so a failing assertion inside the
+/// closure cannot leak its overrides into the next test.
+struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
+
+impl Drop for EnvRestore {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            // SAFETY: the caller still holds ENV_GUARD (this guard is declared
+            // after the lock guard, so it drops first).
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(&name, value),
+                    None => std::env::remove_var(&name),
+                }
+            }
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 fn with_env_vars<F: FnOnce()>(vars: &[(&str, Option<&str>)], f: F) {
     let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let previous: Vec<(&str, Option<String>)> = vars
-        .iter()
-        .map(|(name, _)| (*name, std::env::var(name).ok()))
-        .collect();
+    let _restore = EnvRestore(
+        POLICY_ENV_VARS
+            .iter()
+            .copied()
+            .chain(vars.iter().map(|(name, _)| *name))
+            .map(|name| (name.to_string(), std::env::var_os(name)))
+            .collect(),
+    );
 
     // SAFETY (edition 2024): env mutation is process-global. ENV_GUARD
     // serializes these PTY tests while the override is active.
     unsafe {
+        for name in POLICY_ENV_VARS {
+            std::env::remove_var(name);
+        }
         for (name, value) in vars {
             match value {
                 Some(value) => std::env::set_var(name, value),
@@ -38,15 +86,6 @@ fn with_env_vars<F: FnOnce()>(vars: &[(&str, Option<&str>)], f: F) {
     }
 
     f();
-
-    unsafe {
-        for (name, value) in previous {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
 }
 
 /// A styled glyph emits an SGR escape carrying both the foreground color and
@@ -110,6 +149,52 @@ fn sixel_image_emits_envelope() {
         });
         pb.assert_emits("\u{1b}Pq");
         pb.assert_emits("\u{1b}\\");
+    });
+}
+
+/// A multi-color image reaches the terminal with one color register per
+/// distinct color: the per-band register scan must keep every color in use.
+#[test]
+fn sixel_image_emits_a_register_per_color() {
+    with_env_vars(&[("SLT_FORCE_SIXEL", Some("1"))], || {
+        // Four vertical stripes, six pixels (one sixel band) tall.
+        let stripes = [
+            [255u8, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [128, 128, 128, 255],
+        ];
+        let rgba: Vec<u8> = (0..6).flat_map(|_| stripes.concat()).collect();
+        let mut pb = PtyBackend::new(20, 8);
+        pb.render(|ui| {
+            let _ = ui.sixel_image(&rgba, 4, 6, 20, 4);
+        });
+        for register in 0..stripes.len() {
+            pb.assert_emits(&format!("#{register};2;"));
+        }
+        pb.assert_not_emits(&format!("#{};2;", stripes.len()));
+    });
+}
+
+/// `copy_to_clipboard` queues an OSC 52 write that is flushed with the frame,
+/// and the following frame reports the outcome exactly once.
+#[test]
+fn copy_to_clipboard_emits_osc52_and_reports_sent() {
+    with_env_vars(&[], || {
+        let mut pb = PtyBackend::new(20, 2);
+        pb.render(|ui| {
+            assert_eq!(ui.clipboard_status(), None);
+            ui.copy_to_clipboard("test data");
+        });
+        // base64("test data")
+        pb.assert_emits("\u{1b}]52;c;dGVzdCBkYXRh");
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            pb.render(|ui| statuses.push(ui.clipboard_status()));
+            pb.assert_not_emits("\u{1b}]52;");
+        }
+        assert_eq!(statuses, [Some(slt::ClipboardStatus::Sent), None]);
     });
 }
 

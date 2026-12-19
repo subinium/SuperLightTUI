@@ -22,7 +22,10 @@ impl Context {
         // Issue #262: hand off the partial-chord buffer for this frame. Same
         // lifetime as `keyed_states`: moved out at frame start, moved back at
         // frame end (see `run_frame_kernel`).
-        let chord = std::mem::take(&mut state.chord_states);
+        let mut chord = std::mem::take(&mut state.chord_states);
+        // Expire here rather than only inside `key_chord`: a prefix whose
+        // call site is no longer reached must not stay armed forever.
+        chord.expire(state.diagnostics.tick);
         // Issue #248: hand off the scheduler timer table for this frame. Same
         // lifetime as `named_states`: moved out at frame start, moved back at
         // frame end (where untouched slots are GC'd; see `run_frame_kernel`).
@@ -1337,13 +1340,15 @@ impl Context {
     /// - Do NOT call inside if/else that changes between frames
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let count = ui.use_state(|| 0i32);
-    /// let val = count.get(ui);
+    /// let val = *count.get(ui);
     /// ui.text(format!("Count: {val}"));
     /// if ui.button("+1").clicked {
     ///     *count.get_mut(ui) += 1;
     /// }
+    /// # });
     /// ```
     pub fn use_state<T: 'static>(&mut self, init: impl FnOnce() -> T) -> State<T> {
         let idx = self.rollback.hook_cursor;
@@ -1419,9 +1424,13 @@ impl Context {
     /// transition (so widgets that mount in their final state don't pop).
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// # let is_open = true;
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let opacity = ui.animate_bool("sidebar::visible", is_open);
     /// // 0.0 ≤ opacity ≤ 1.0; use as alpha or visibility threshold.
+    /// assert!((0.0..=1.0).contains(&opacity));
+    /// # });
     /// ```
     ///
     /// # See also
@@ -1460,9 +1469,12 @@ impl Context {
     /// Pick a unique id per call site to avoid the collision.
     ///
     /// # Example
-    /// ```ignore
-    /// let bar_height = ui.animate_value("loading::bar", target_height, 30);
-    /// ui.bar(bar_height);
+    /// ```
+    /// # let target_ratio = 0.75;
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
+    /// let ratio = ui.animate_value("loading::bar", target_ratio, 30);
+    /// let _ = ui.progress(ratio);
+    /// # });
     /// ```
     ///
     /// # Comparison with `Tween`
@@ -1843,7 +1855,6 @@ impl Context {
     /// ```
     pub fn cancel(&mut self, id: &str) {
         self.scheduler.named.remove(id);
-        self.scheduler.keyed.remove(id);
     }
 
     /// Wall-clock time elapsed since `id` was first scheduled, or `None` if no
@@ -1868,12 +1879,7 @@ impl Context {
     /// # Ok::<_, std::io::Error>(())
     /// ```
     pub fn elapsed(&self, id: &str) -> Option<std::time::Duration> {
-        let started = self
-            .scheduler
-            .named
-            .get(id)
-            .or_else(|| self.scheduler.keyed.get(id))
-            .map(|slot| slot.started)?;
+        let started = self.scheduler.named.get(id).map(|slot| slot.started)?;
         // #490: a displayed elapsed time changes every tick.
         self.request_frame();
         Some(self.frame_instant.saturating_duration_since(started))
@@ -1920,12 +1926,20 @@ impl Context {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// struct Theme { accent: slt::Color }
-    /// ui.provide(Theme { accent: slt::Color::Red }, |ui| {
-    ///     // Any widget here can `let theme = ui.use_context::<Theme>();`
+    /// ```
+    /// struct Accent(slt::Color);
+    ///
+    /// fn render_button(ui: &mut slt::Context) {
+    ///     let accent = ui.use_context::<Accent>().0;
+    ///     ui.text("Save").fg(accent);
+    /// }
+    ///
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
+    /// ui.provide(Accent(slt::Color::Red), |ui| {
+    ///     // Any widget in here can read the value with `use_context`.
     ///     render_button(ui);
     /// });
+    /// # });
     /// ```
     pub fn provide<T: 'static, R>(&mut self, value: T, body: impl FnOnce(&mut Context) -> R) -> R {
         self.context_stack
@@ -2284,11 +2298,21 @@ impl Context {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// for (i, item) in items.iter().enumerate() {
-    ///     let row_state = ui.use_state_keyed(format!("row-{i}"), || ItemState::default());
-    ///     // ...
+    /// ```
+    /// #[derive(Default)]
+    /// struct ItemState {
+    ///     expanded: bool,
     /// }
+    ///
+    /// # let items = ["a", "b"];
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
+    /// for (i, item) in items.iter().enumerate() {
+    ///     let row_state = ui.use_state_keyed(format!("row-{i}"), ItemState::default);
+    ///     if row_state.get(ui).expanded {
+    ///         ui.text(*item);
+    ///     }
+    /// }
+    /// # });
     /// ```
     ///
     /// [`use_state`]: Self::use_state
@@ -2313,8 +2337,12 @@ impl Context {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```
+    /// # let i = 0;
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let counter = ui.use_state_keyed_default::<i32>(format!("c-{i}"));
+    /// assert_eq!(*counter.get(ui), 0);
+    /// # });
     /// ```
     pub fn use_state_keyed_default<T: Default + 'static>(
         &mut self,
@@ -2356,12 +2384,17 @@ impl Context {
     ///
     /// # Common patterns
     ///
-    /// ```ignore
+    /// ```
+    /// # fn initialize_logger() {}
+    /// # fn load_tab_data(_tab: usize) {}
+    /// # let selected_tab = 0usize;
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// // Run once on first frame:
     /// ui.use_effect(|_| initialize_logger(), &());
     ///
     /// // Run when `selected_tab` changes:
     /// ui.use_effect(|tab| load_tab_data(*tab), &selected_tab);
+    /// # });
     /// ```
     pub fn use_effect<D: PartialEq + Clone + 'static>(&mut self, f: impl FnOnce(&D), deps: &D) {
         let idx = self.rollback.hook_cursor;
@@ -2425,19 +2458,26 @@ impl Context {
     /// **Shape A — name a widget that follows immediately** (the common
     /// pattern; the widget reuses the reserved slot):
     ///
-    /// ```ignore
+    /// ```
+    /// # let mut search_state = slt::widgets::TextInputState::new();
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let _ = ui.register_focusable_named("search");
     /// let _ = ui.text_input(&mut search_state);
     /// // later: ui.focus_by_name("search") jumps to the text_input
+    /// # });
     /// ```
     ///
     /// **Shape B — register a named focusable region with no inner
     /// widget** (e.g. a custom render area that handles its own keys
     /// when focused):
     ///
-    /// ```ignore
+    /// ```
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let focused = ui.register_focusable_named("canvas");
-    /// if focused { /* react to keys via key_presses_when */ }
+    /// if focused {
+    ///     // React to keys with `key_presses_when(focused)`.
+    /// }
+    /// # });
     /// ```
     pub fn register_focusable_named(&mut self, name: &str) -> bool {
         // Modal/overlay suppression: when a modal is active and we're not
@@ -2555,10 +2595,12 @@ impl Context {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// if ui.button("Find").clicked {
-    ///     ui.focus_by_name("search");
+    ///     let _ = ui.focus_by_name("search");
     /// }
+    /// # });
     /// ```
     pub fn focus_by_name(&mut self, name: &str) -> bool {
         // Resolve against either the previous frame's settled map or the
@@ -2610,7 +2652,8 @@ impl Context {
     /// immutably, collect the indices first and consume them after the
     /// loop:
     ///
-    /// ```ignore
+    /// ```
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let focused = ui.register_focusable();
     /// let mut hits: Vec<usize> = Vec::new();
     /// for (i, key) in ui.key_presses_when(focused) {
@@ -2619,7 +2662,10 @@ impl Context {
     ///         // ... handle Enter ...
     ///     }
     /// }
-    /// for i in hits { ui.consume_event(i); }
+    /// for i in hits {
+    ///     ui.consume_event(i);
+    /// }
+    /// # });
     /// ```
     pub fn key_presses_when(
         &self,
@@ -2678,10 +2724,12 @@ impl Context {
     /// warning is emitted on the first call per frame, since those modes have
     /// no scrollback area to write to.
     ///
-    /// The headless [`crate::TestBackend`] accumulates the lines into the
-    /// frame state where they can be drained by tests via
-    /// [`Context::take_static_log`] (or by inspecting the buffer when
-    /// constructing a custom backend).
+    /// The headless [`crate::TestBackend`] keeps the lines queued so tests
+    /// can read them with [`Context::take_static_log`]. A custom loop around
+    /// [`crate::frame()`] takes them after each frame with
+    /// [`crate::AppState::take_static_log`]. Lines nobody takes are kept up
+    /// to a backlog of 10,000; older ones are dropped when the next frame
+    /// starts.
     ///
     /// # Order
     ///

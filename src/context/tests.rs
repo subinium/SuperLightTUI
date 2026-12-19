@@ -1110,21 +1110,99 @@ fn key_chord_timeout_expires() {
     let mut ctx = Context::new(vec![Event::key_char('g')], 40, 4, &mut state, Theme::dark());
     assert!(!ctx.key_chord("gg"));
     state.chord_states = std::mem::take(&mut ctx.chord);
-    assert_eq!(state.chord_states.pending, "g");
+    assert_eq!(state.chord_states.armed.len(), 1);
+    assert_eq!(state.chord_states.armed[0].matched, 1);
 
     // Frame well past the default timeout, with no key: prefix must expire.
     state.diagnostics.tick = crate::DEFAULT_CHORD_TIMEOUT_TICKS + 5;
     let mut ctx = Context::new(Vec::new(), 40, 4, &mut state, Theme::dark());
     assert!(!ctx.key_chord("gg"));
     state.chord_states = std::mem::take(&mut ctx.chord);
-    assert_eq!(
-        state.chord_states.pending, "",
+    assert!(
+        state.chord_states.armed.is_empty(),
         "stale prefix must be cleared after timeout"
     );
 
     // A fresh `g` after expiry only arms again; it must not complete.
     let mut ctx = Context::new(vec![Event::key_char('g')], 40, 4, &mut state, Theme::dark());
     assert!(!ctx.key_chord("gg"), "post-timeout `g` must not complete");
+}
+
+/// Two chords registered in the same frame, as in the `key_chord` doc
+/// example. They shared one prefix buffer, and each call rewrote it with its
+/// own view of the keys, so neither chord could ever complete.
+#[test]
+fn several_key_chords_in_one_frame_keep_their_own_progress() {
+    use crate::test_utils::TestBackend;
+    use std::cell::Cell;
+
+    let top = Cell::new(0u32);
+    let finder = Cell::new(0u32);
+    let tab = Cell::new(0u32);
+    let frame = |ui: &mut Context| {
+        if ui.key_chord("gg") {
+            top.set(top.get() + 1);
+        }
+        if ui.key_chord("<space>ff") {
+            finder.set(finder.get() + 1);
+        }
+        if ui.key_chord("gt") {
+            tab.set(tab.get() + 1);
+        }
+        ui.text("hi");
+    };
+
+    let mut tb = TestBackend::new(40, 4);
+    tb.sequence()
+        .key(KeyCode::Char('g'), frame)
+        .key(KeyCode::Char('g'), frame)
+        .run();
+    assert_eq!((top.get(), finder.get(), tab.get()), (1, 0, 0));
+
+    // The keys that fired `gg` are spent: a following `t` is not `gt`.
+    tb.sequence().key(KeyCode::Char('t'), frame).run();
+    assert_eq!((top.get(), finder.get(), tab.get()), (1, 0, 0));
+
+    tb.sequence()
+        .key(KeyCode::Char(' '), frame)
+        .key(KeyCode::Char('f'), frame)
+        .key(KeyCode::Char('f'), frame)
+        .run();
+    assert_eq!((top.get(), finder.get(), tab.get()), (1, 1, 0));
+
+    tb.sequence()
+        .key(KeyCode::Char('g'), frame)
+        .key(KeyCode::Char('t'), frame)
+        .run();
+    assert_eq!((top.get(), finder.get(), tab.get()), (1, 1, 1));
+}
+
+/// A prefix expires on the frame clock even when its `key_chord` call site
+/// is no longer reached. It used to expire only inside `key_chord`, so a
+/// prefix typed before a screen change stayed armed forever and kept an
+/// idle-skipping run loop rendering every tick.
+#[test]
+fn key_chord_prefix_expires_without_its_call_site() {
+    let mut state = FrameState::default();
+
+    state.diagnostics.tick = 0;
+    let mut ctx = Context::new(vec![Event::key_char('g')], 40, 4, &mut state, Theme::dark());
+    assert!(!ctx.key_chord("gg"));
+    state.chord_states = std::mem::take(&mut ctx.chord);
+    assert_eq!(state.chord_states.armed.len(), 1);
+
+    // Still within the timeout: the prefix is kept across a frame that does
+    // not call `key_chord`.
+    state.diagnostics.tick = crate::DEFAULT_CHORD_TIMEOUT_TICKS;
+    let mut ctx = Context::new(Vec::new(), 40, 4, &mut state, Theme::dark());
+    state.chord_states = std::mem::take(&mut ctx.chord);
+    assert_eq!(state.chord_states.armed.len(), 1);
+
+    // Past it: gone, with no `key_chord` call at all.
+    state.diagnostics.tick = crate::DEFAULT_CHORD_TIMEOUT_TICKS + 1;
+    let mut ctx = Context::new(Vec::new(), 40, 4, &mut state, Theme::dark());
+    state.chord_states = std::mem::take(&mut ctx.chord);
+    assert!(state.chord_states.armed.is_empty());
 }
 
 #[test]

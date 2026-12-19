@@ -12,6 +12,9 @@ pub use code_editor::*;
 mod history;
 use history::{TextInputHistory, TextInputMeta, TextareaHistory, TextareaMeta};
 
+#[cfg(test)]
+mod edit_tracking_tests;
+
 /// Locate the first complete grapheme boundary at or after an insertion edge.
 pub(crate) fn grapheme_cursor_after(text: &str, byte: usize) -> usize {
     text.grapheme_indices(true)
@@ -574,6 +577,18 @@ impl TextInputState {
     /// assert_eq!(code.cursor, 4);
     /// ```
     pub fn set_value(&mut self, value: impl Into<String>) {
+        let value = self.normalize_value(value);
+        self.cursor = value.graphemes(true).count();
+        self.value = value;
+        self.reset_editing();
+    }
+
+    /// Normalise a whole replacement value for this single-line field: line
+    /// breaks become spaces and the result is cut to `max_length` grapheme
+    /// clusters. Shared by [`set_value`](Self::set_value) and suggestion
+    /// acceptance so neither can store a value the field would not accept
+    /// from the keyboard.
+    pub(crate) fn normalize_value(&self, value: impl Into<String>) -> String {
         let mut value: String = value.into();
         if value.contains(['\r', '\n']) {
             value = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
@@ -583,9 +598,7 @@ impl TextInputState {
         {
             value.truncate(byte);
         }
-        self.cursor = value.graphemes(true).count();
-        self.value = value;
-        self.reset_editing();
+        value
     }
 
     /// Programmatic replacement starts a fresh editing session: no selection
@@ -614,9 +627,11 @@ impl TextInputState {
     /// assert_eq!(s.selected_text(), Some("world"));
     /// ```
     pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        // Checked first: without an anchor (the usual case, every frame)
+        // the value is not measured.
+        let anchor = self.editing.anchor?;
         let len = self.value.graphemes(true).count();
-        let anchor = self.editing.anchor?.min(len);
-        normalized_range(anchor, self.cursor.min(len))
+        normalized_range(anchor.min(len), self.cursor.min(len))
     }
 
     /// The selected text, or `None` when nothing is selected. For a
@@ -1018,6 +1033,7 @@ impl Drop for AsyncValidation {
 /// assert_eq!(field.trigger, ValidateTrigger::OnChange);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ValidateTrigger {
     /// Validate on every value change (each keystroke).
     OnChange,
@@ -1562,15 +1578,47 @@ pub(crate) struct TextareaNavigation {
     pub(crate) desired_cells: usize,
 }
 
+/// What a soft-wrap layout depends on besides the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WrapKey {
+    /// Wrap width in cells.
+    width: u32,
+    /// Tab-stop spacing of the code editor's layout; `0` for the plain
+    /// `textarea` layout, which does not expand tabs.
+    tab_width: usize,
+    /// Whether East Asian Ambiguous characters measured two cells when the
+    /// layout was built (`RunConfig::ambiguous_wide`).
+    ambiguous_wide: bool,
+}
+
+impl WrapKey {
+    /// The key of a layout built now, on this thread: cell widths follow
+    /// the frame's ambiguous-width setting.
+    pub(crate) fn new(width: u32, tab_width: usize) -> Self {
+        Self {
+            width,
+            tab_width,
+            ambiguous_wide: crate::width::ambiguous_wide(),
+        }
+    }
+}
+
+/// Lays out a run of rows: one or more visual lines per row, in order, with
+/// `logical_row` counted from the start of the run. Each row must wrap
+/// independently of its neighbours.
+pub(crate) type WrapRows<'a> = &'a dyn Fn(&[String]) -> Vec<crate::context::TextareaVLine>;
+
 /// Issue #415: the soft-wrap layout of a [`TextareaState`], kept across
-/// frames so an unchanged wrapped document is not re-wrapped every frame.
+/// frames so an unchanged wrapped document is not re-wrapped every frame and
+/// an edit re-wraps only the rows it changed.
 ///
 /// Validity is checked against a contiguous copy of the rows the layout was
-/// built from (one byte comparison per frame), because `lines` is public and
-/// may change without the widget seeing an edit.
+/// built from (one byte comparison per refresh), because `lines` is public
+/// and may change without the widget seeing an edit. The comparison also
+/// finds the rows that differ, whoever changed them.
 #[derive(Default)]
 pub(crate) struct TextareaWrapCache {
-    width: u32,
+    key: WrapKey,
     /// The rows the layout was built from, concatenated.
     text: String,
     /// End offset of each row in `text`.
@@ -1582,7 +1630,7 @@ pub(crate) struct TextareaWrapCache {
 impl std::fmt::Debug for TextareaWrapCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TextareaWrapCache")
-            .field("width", &self.width)
+            .field("key", &self.key)
             .field("rows", &self.ends.len())
             .field("visual_lines", &self.vlines.len())
             .finish_non_exhaustive()
@@ -1590,39 +1638,216 @@ impl std::fmt::Debug for TextareaWrapCache {
 }
 
 impl TextareaWrapCache {
-    /// Whether the cached layout was built from exactly `lines` at `width`.
-    fn matches(&self, lines: &[String], width: u32) -> bool {
-        if !self.built || self.width != width || self.ends.len() != lines.len() {
-            return false;
-        }
-        let text = self.text.as_bytes();
-        let mut start = 0;
-        lines.iter().zip(&self.ends).all(|(line, &end)| {
-            let same = text.get(start..end) == Some(line.as_bytes());
-            start = end;
-            same
-        })
+    /// The cached copy of row `row`.
+    fn row(&self, row: usize) -> &[u8] {
+        let start = if row == 0 { 0 } else { self.ends[row - 1] };
+        &self.text.as_bytes()[start..self.ends[row]]
     }
 
-    /// The soft-wrap layout of `lines` at `width`, rebuilt only when either
-    /// changed since the previous call.
-    pub(crate) fn visual_lines(
-        &mut self,
-        lines: &[String],
-        width: u32,
-    ) -> &[crate::context::TextareaVLine] {
-        if !self.matches(lines, width) {
-            self.vlines = crate::context::textarea_build_visual_lines(lines, width);
-            self.text.clear();
-            self.ends.clear();
-            for line in lines {
-                self.text.push_str(line);
-                self.ends.push(self.text.len());
-            }
-            self.width = width;
-            self.built = true;
+    /// Bring the layout up to date with `lines` and `key`.
+    ///
+    /// Nothing is laid out when both match the previous call. When only
+    /// some rows differ, those rows are laid out again and the rest of the
+    /// layout is shifted into place, so the cost of an edit is a byte
+    /// comparison of the document plus the wrapping of the edited rows.
+    pub(crate) fn refresh(&mut self, lines: &[String], key: WrapKey, wrap: WrapRows<'_>) {
+        if !self.built || self.key != key {
+            self.rebuild(lines, key, wrap);
+            return;
         }
+        let old_len = self.ends.len();
+        let new_len = lines.len();
+        let shared = old_len.min(new_len);
+        // This pass runs on every frame of a wrapped widget, usually over
+        // the whole unchanged document, so it walks both sides in step
+        // instead of looking each row up.
+        let text = self.text.as_bytes();
+        let mut start = 0;
+        let top = lines
+            .iter()
+            .zip(&self.ends)
+            .take_while(|&(line, &end)| {
+                let same = text.get(start..end) == Some(line.as_bytes());
+                start = end;
+                same
+            })
+            .count();
+        if top == old_len && top == new_len {
+            return;
+        }
+        let bottom = (0..shared - top)
+            .take_while(|&back| {
+                self.row(old_len - 1 - back) == lines[new_len - 1 - back].as_bytes()
+            })
+            .count();
+        self.patch(lines, top, bottom, wrap);
+    }
+
+    /// Lay out everything from scratch.
+    fn rebuild(&mut self, lines: &[String], key: WrapKey, wrap: WrapRows<'_>) {
+        self.vlines = wrap(lines);
+        self.text.clear();
+        self.ends.clear();
+        for line in lines {
+            self.text.push_str(line);
+            self.ends.push(self.text.len());
+        }
+        self.key = key;
+        self.built = true;
+    }
+
+    /// Replace the layout and the copy of the rows between the first `top`
+    /// and the last `bottom` rows, which are unchanged.
+    fn patch(&mut self, lines: &[String], top: usize, bottom: usize, wrap: WrapRows<'_>) {
+        let old_len = self.ends.len();
+        let new_len = lines.len();
+        let (old_end, new_end) = (old_len - bottom, new_len - bottom);
+        let changed = &lines[top..new_end];
+
+        // Layout: rows are in order, so each side of the change is a run.
+        let from = self.vlines.partition_point(|line| line.logical_row < top);
+        let to = self
+            .vlines
+            .partition_point(|line| line.logical_row < old_end);
+        let mut laid_out = wrap(changed);
+        for line in &mut laid_out {
+            line.logical_row += top;
+        }
+        let after = from + laid_out.len();
+        self.vlines.splice(from..to, laid_out);
+        if new_len != old_len {
+            for line in &mut self.vlines[after..] {
+                line.logical_row = line.logical_row + new_len - old_len;
+            }
+        }
+
+        // The copy of the rows the layout now describes.
+        let byte_start = if top == 0 { 0 } else { self.ends[top - 1] };
+        let byte_end = if old_end == 0 {
+            0
+        } else {
+            self.ends[old_end - 1]
+        };
+        let mut text = String::with_capacity(changed.iter().map(String::len).sum());
+        let mut ends = Vec::with_capacity(changed.len());
+        for line in changed {
+            text.push_str(line);
+            ends.push(byte_start + text.len());
+        }
+        let old_bytes = byte_end - byte_start;
+        let new_bytes = text.len();
+        self.text.replace_range(byte_start..byte_end, &text);
+        self.ends.splice(top..old_end, ends);
+        if new_bytes != old_bytes {
+            for end in &mut self.ends[new_end..] {
+                *end = *end + new_bytes - old_bytes;
+            }
+        }
+    }
+
+    /// The layout as of the last [`refresh`](Self::refresh).
+    pub(crate) fn vlines(&self) -> &[crate::context::TextareaVLine] {
         &self.vlines
+    }
+
+    /// Panic unless the cached layout is what laying out `lines` from
+    /// scratch gives. Unit tests run it on every layout the widgets read.
+    #[cfg(test)]
+    pub(crate) fn assert_describes(&self, lines: &[String], wrap: WrapRows<'_>) {
+        let flat = |layout: &[crate::context::TextareaVLine]| -> Vec<(usize, usize, usize)> {
+            layout
+                .iter()
+                .map(|line| (line.logical_row, line.char_start, line.char_count))
+                .collect()
+        };
+        assert_eq!(flat(&self.vlines), flat(&wrap(lines)), "stale wrap layout");
+        let mut text = String::new();
+        let mut ends = Vec::new();
+        for line in lines {
+            text.push_str(line);
+            ends.push(text.len());
+        }
+        assert_eq!((&self.text, &self.ends), (&text, &ends), "stale wrap copy");
+    }
+}
+
+/// Rows of a [`TextareaState`] that the edits of one frame touched, with
+/// their content from before the first of those edits.
+///
+/// `Response::changed` reports the net result of a frame's events (typing a
+/// character and deleting it again is not a change), which takes the text
+/// from before the frame. Every editing primitive names the rows it is about
+/// to rewrite ([`TextareaState::touch_rows`]); keeping only those rows makes
+/// the answer exact while a keystroke copies the rows it edits, not the
+/// document.
+#[derive(Debug, Default)]
+pub(crate) struct EditBaseline {
+    /// A frame's input loop is collecting edits.
+    active: bool,
+    window: Option<EditWindow>,
+}
+
+/// One contiguous run of touched rows: everything outside it is untouched.
+#[derive(Debug)]
+struct EditWindow {
+    /// Leading rows no edit has touched.
+    top: usize,
+    /// Trailing rows no edit has touched.
+    bottom: usize,
+    /// The rows between them as they were before the batch.
+    before: Vec<String>,
+}
+
+impl EditBaseline {
+    /// Start collecting, forgetting any earlier batch.
+    pub(crate) fn begin(&mut self) {
+        self.active = true;
+        self.window = None;
+    }
+
+    /// Rows `rows` of `lines` are about to be rewritten; an empty range at
+    /// row `n` announces rows inserted before row `n`.
+    pub(crate) fn touch(&mut self, lines: &[String], rows: std::ops::Range<usize>) {
+        if !self.active {
+            return;
+        }
+        let len = lines.len();
+        let start = rows.start.min(len);
+        let end = rows.end.clamp(start, len);
+        let Some(window) = self.window.as_mut() else {
+            self.window = Some(EditWindow {
+                top: start,
+                bottom: len - end,
+                before: lines[start..end].to_vec(),
+            });
+            return;
+        };
+        // Rows outside the window are still what they were before the
+        // batch, so growing the window copies them as they are now.
+        if start < window.top {
+            window
+                .before
+                .splice(0..0, lines[start..window.top].iter().cloned());
+            window.top = start;
+        }
+        let tail = len.saturating_sub(window.bottom);
+        if end > tail {
+            window.before.extend_from_slice(&lines[tail..end]);
+            window.bottom = len - end;
+        }
+    }
+
+    /// Stop collecting and report whether `lines` differs from the text at
+    /// [`begin`](Self::begin).
+    pub(crate) fn finish(&mut self, lines: &[String]) -> bool {
+        self.active = false;
+        let Some(window) = self.window.take() else {
+            return false;
+        };
+        let end = lines.len().saturating_sub(window.bottom);
+        lines
+            .get(window.top..end)
+            .is_none_or(|now| now != window.before.as_slice())
     }
 }
 
@@ -1712,6 +1937,8 @@ pub struct TextareaState {
     pub(crate) caret_glyph: Option<(usize, usize)>,
     /// Issue #415: soft-wrap layout reused while the document is unchanged.
     pub(crate) wrap_cache: TextareaWrapCache,
+    /// Rows touched by the current frame's edits, for `Response::changed`.
+    pub(crate) baseline: EditBaseline,
 }
 
 impl Clone for TextareaState {
@@ -1735,6 +1962,7 @@ impl Clone for TextareaState {
             ctrl_a_disabled: self.ctrl_a_disabled,
             caret_glyph: None,
             wrap_cache: TextareaWrapCache::default(),
+            baseline: EditBaseline::default(),
         }
     }
 }
@@ -1758,6 +1986,7 @@ impl TextareaState {
             ctrl_a_disabled: false,
             caret_glyph: None,
             wrap_cache: TextareaWrapCache::default(),
+            baseline: EditBaseline::default(),
         }
     }
 
@@ -1776,9 +2005,34 @@ impl TextareaState {
     pub fn grapheme_len(&self) -> usize {
         self.lines
             .iter()
-            .map(|line| line.graphemes(true).count())
+            .map(|line| {
+                // Printable ASCII is one cluster per byte, which spares the
+                // segmenter for the rows of a typical document.
+                if crate::cell::is_printable_ascii(line) {
+                    line.len()
+                } else {
+                    line.graphemes(true).count()
+                }
+            })
             .sum::<usize>()
             .saturating_add(self.lines.len().saturating_sub(1))
+    }
+
+    /// Whether inserting `text` certainly stays within `max` clusters.
+    ///
+    /// A cluster and a logical newline are each at least one byte, so the
+    /// byte length bounds the length the document would have. With a limit
+    /// well above the text, which is the usual case, a keystroke then adds
+    /// up row lengths instead of segmenting the document.
+    fn insert_fits(&self, text: &str, max: usize) -> bool {
+        let separators = self.lines.len().saturating_sub(1);
+        self.lines
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(separators)
+            .saturating_add(text.len())
+            <= max
     }
 
     /// Replace the content with the given text, splitting on newlines.
@@ -1905,10 +2159,18 @@ impl TextareaState {
         true
     }
 
+    /// Announce that rows `rows` are about to be rewritten (see
+    /// [`EditBaseline`]). Every primitive that changes `lines` while the
+    /// widget handles input calls this first.
+    pub(crate) fn touch_rows(&mut self, rows: std::ops::Range<usize>) {
+        self.baseline.touch(&self.lines, rows);
+    }
+
     /// Remove `range` without recording history and put the cursor at its
     /// start.
     fn remove_range(&mut self, range: std::ops::Range<(usize, usize)>) {
         let ((r1, c1), (r2, c2)) = (range.start, range.end);
+        self.touch_rows(r1..r2 + 1);
         let b1 = grapheme_byte(&self.lines[r1], c1);
         let b2 = grapheme_byte(&self.lines[r2], c2);
         let mut joined = String::with_capacity(b1 + self.lines[r2].len() - b2);
@@ -1946,12 +2208,15 @@ impl TextareaState {
             .grapheme_indices(true)
             .nth(self.cursor_col)
             .map_or(line.len(), |(byte, _)| byte);
-        let max = self.max_length.map(|max| {
-            max.saturating_sub(
-                self.grapheme_len()
-                    .saturating_sub(line.graphemes(true).count()),
-            )
-        });
+        let max = self
+            .max_length
+            .filter(|&max| !self.insert_fits(text, max))
+            .map(|max| {
+                max.saturating_sub(
+                    self.grapheme_len()
+                        .saturating_sub(line.graphemes(true).count()),
+                )
+            });
         // Logical newline separators count independently even if an existing
         // trailing CR would combine with an inserted LF in Unicode text.
         let max = if line[..byte].ends_with('\r') && text.starts_with('\n') {
@@ -1970,6 +2235,7 @@ impl TextareaState {
         if !typing || !self.last_was_char_insert {
             self.push_history();
         }
+        self.touch_rows(self.cursor_row..self.cursor_row + 1);
         if result.contains('\n') {
             self.lines.splice(
                 self.cursor_row..=self.cursor_row,
@@ -2095,7 +2361,13 @@ impl TextareaState {
     /// when a state was restored.
     pub(crate) fn undo(&mut self) -> bool {
         let live = self.history_meta();
-        let Some(meta) = self.history.undo(&mut self.lines, live) else {
+        let baseline = &mut self.baseline;
+        let Some(meta) = self
+            .history
+            .undo(&mut self.lines, live, &mut |lines, rows| {
+                baseline.touch(lines, rows);
+            })
+        else {
             return false;
         };
         self.restore_meta(meta);
@@ -2108,7 +2380,10 @@ impl TextareaState {
     /// No-op when already at the newest state. Returns `true` when a state
     /// was restored.
     pub(crate) fn redo(&mut self) -> bool {
-        let Some(meta) = self.history.redo(&mut self.lines) else {
+        let baseline = &mut self.baseline;
+        let Some(meta) = self.history.redo(&mut self.lines, &mut |lines, rows| {
+            baseline.touch(lines, rows);
+        }) else {
             return false;
         };
         self.restore_meta(meta);

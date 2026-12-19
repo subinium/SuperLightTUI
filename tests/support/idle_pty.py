@@ -6,11 +6,12 @@ SCRIPT_JSON is a list of timed actions relative to child start:
   {"at": 0.8, "write": "a"}                 write bytes (UTF-8, escapes allowed)
   {"at": 1.4, "resize": [100, 30]}          TIOCSWINSZ + SIGWINCH
 Each WATCH string is searched in the output; the report gives the first time
-it appeared. SLT_IDLE_* variables are passed through to the child.
+it appeared and its byte offset in the output. SLT_IDLE_* variables are passed
+through to the child.
 
 Prints one JSON object: output chunk timeline, action times, first-seen
-times of WATCH strings, child CPU seconds (rusage), wall time, exit status
-and the child's `SLT_RESULT {...}` line.
+times and byte offsets of WATCH strings, child CPU seconds (rusage), wall
+time, exit status and the child's `SLT_RESULT {...}` line.
 """
 
 import errno
@@ -133,6 +134,11 @@ print(
             "chunks": chunks,
             "actions": actions,
             "seen": seen,
+            "offsets": {
+                watch.decode(): offset
+                for watch in watches
+                if (offset := data.find(watch)) >= 0
+            },
             "result": result,
             "tail": data[-400:].decode(errors="replace") if result is None else "",
         }

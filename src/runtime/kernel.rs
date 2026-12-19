@@ -13,6 +13,29 @@ use crate::{Backend, Buffer, Context, Event, KeyCode, context, event, layout};
 /// Re-exported into `context::runtime` so reads/writes never drift.
 pub(crate) const STATIC_LOG_NAMED_STATE_KEY: &str = "__slt_static_log_pending";
 
+/// Most [`Context::static_log`] lines that may still be queued when a new
+/// frame starts.
+///
+/// `run_static` drains the queue after every frame, so it never comes near
+/// this. A custom loop or a headless backend that logs but never takes the
+/// lines would otherwise keep every line for the life of the process; past
+/// this backlog the oldest undrained lines are dropped. The lines logged
+/// during a single frame are never limited.
+pub(crate) const STATIC_LOG_BACKLOG_LIMIT: usize = 10_000;
+
+/// Drop the oldest undrained static-log lines beyond
+/// [`STATIC_LOG_BACKLOG_LIMIT`]. Called at the start of every kernel
+/// iteration, before the frame can add lines of its own.
+pub(crate) fn trim_static_log_backlog(state: &mut FrameState) {
+    if let Some(boxed) = state.named_states.get_mut(STATIC_LOG_NAMED_STATE_KEY)
+        && let Some(lines) = boxed.downcast_mut::<Vec<String>>()
+        && lines.len() > STATIC_LOG_BACKLOG_LIMIT
+    {
+        let excess = lines.len() - STATIC_LOG_BACKLOG_LIMIT;
+        lines.drain(..excess);
+    }
+}
+
 /// Reserved sentinel key used by [`Context::publish_keymap`] (issue #236).
 /// Re-exported into `context::runtime` so reads/writes never drift.
 pub(crate) const KEYMAP_REGISTRY_NAMED_STATE_KEY: &str = "__slt_keymap_registry";
@@ -196,6 +219,7 @@ pub(crate) fn run_frame_kernel(
     for event in &events {
         process_run_loop_event(event, state, &mut resized);
     }
+    trim_static_log_backlog(state);
     // Issue #236: reset the per-frame keymap registry before constructing
     // `Context`. Widgets that call `publish_keymap` accumulate fresh
     // entries; entries from the previous frame must not leak through
@@ -756,4 +780,49 @@ pub(crate) fn clear_frame_layout_cache(state: &mut FrameState) {
     // Dropping them forces a cache miss for all `cached` regions on the next
     // frame, matching the layout-feedback invalidation above.
     state.region_versions.clear();
+}
+
+#[cfg(test)]
+mod static_log_backlog_tests {
+    use super::*;
+    use crate::Rect;
+
+    struct Offscreen(Buffer);
+
+    impl Backend for Offscreen {
+        fn size(&self) -> (u32, u32) {
+            (self.0.area.width, self.0.area.height)
+        }
+        fn buffer_mut(&mut self) -> &mut Buffer {
+            &mut self.0
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A backend that never takes the lines must not keep all of them: the
+    /// queue is cut back to the backlog limit when a frame starts, and the
+    /// lines of the frame itself are kept whole.
+    #[test]
+    fn undrained_static_log_lines_stop_at_the_backlog_limit() {
+        let mut backend = Offscreen(Buffer::empty(Rect::new(0, 0, 10, 1)));
+        let mut state = crate::AppState::new();
+        let config = RunConfig::default();
+        let per_frame = STATIC_LOG_BACKLOG_LIMIT / 2 + 1;
+        for frame in 0..5 {
+            crate::frame(&mut backend, &mut state, &config, &[], &mut |ui| {
+                for line in 0..per_frame {
+                    ui.static_log(format!("{frame}:{line}"));
+                }
+            })
+            .unwrap();
+        }
+        let lines = state.take_static_log();
+        assert_eq!(lines.len(), STATIC_LOG_BACKLOG_LIMIT + per_frame);
+        assert_eq!(lines.last().map(String::as_str), Some("4:5000"));
+        // The newest lines survive; the oldest frames are the ones dropped.
+        assert!(lines.iter().all(|line| !line.starts_with("0:")));
+        assert!(state.take_static_log().is_empty());
+    }
 }

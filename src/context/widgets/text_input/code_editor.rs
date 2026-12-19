@@ -8,11 +8,12 @@
 //! is virtualized: only visible rows are emitted and only the highlight
 //! chunks that intersect them are (re-)highlighted.
 
-use super::textarea::{TextareaInput, TextareaInputHooks, visual_cursor};
+use super::textarea::{TextareaInputHooks, TextareaWrap, visual_cursor};
 use super::*;
 use crate::event::KeyEvent;
 use crate::widgets::{
-    CodeEditorState, EditorLayout, cluster_cells, display_cols, grapheme_byte, is_printable_ascii,
+    CodeEditorState, EditorLayout, TextareaWrapCache, WrapKey, cluster_cells, display_cols,
+    grapheme_byte, is_printable_ascii,
 };
 
 /// Rows scrolled per mouse-wheel notch.
@@ -120,8 +121,11 @@ impl CodeEditor<'_> {
     }
 
     /// Soft-wrap long lines at the text width instead of scrolling
-    /// horizontally (off by default). Wrapping lays out the whole document
-    /// each frame, so very long files are cheaper without it.
+    /// horizontally (off by default). The wrapped layout covers the whole
+    /// document: it is kept between frames and an edit re-wraps only the
+    /// rows it changed, but every frame still compares the document with
+    /// the copy the layout was built from, so very long files are cheaper
+    /// without it.
     pub fn wrap(mut self, on: bool) -> Self {
         self.opts.wrap = on;
         self
@@ -594,15 +598,19 @@ fn render_code_editor(
     };
     let mut key_hook =
         |ta: &mut TextareaState, key: &KeyEvent| cfg.handle_key(ta, key) || page_key(ta, key, rows);
-    let build = |lines: &[String]| editor_visual_lines(lines, pre_text_w, tab_width);
-    let TextareaInput { pre_lines, vlines } = ctx.textarea_input(
+    let wrap_key = |width: u32| WrapKey::new(width, tab_width.max(1));
+    let build_pre = |lines: &[String]| editor_visual_lines(lines, pre_text_w, tab_width);
+    let input = ctx.textarea_input(
         &mut state.textarea,
         focused,
         focus_slot,
         box_rect,
         TextareaInputHooks {
             key: &mut key_hook,
-            visual_lines: &build,
+            wrap: opts.wrap.then_some(TextareaWrap {
+                key: wrap_key(pre_text_w),
+                rows: &build_pre,
+            }),
             pos_at: &pos_at,
             edits_tab: cfg.tab_indents,
         },
@@ -612,24 +620,37 @@ fn render_code_editor(
     let line_count = ta.lines.len();
     let gutter = gutter_width(line_count, opts.line_numbers);
     let text_w = text_width(line_count).max(1);
+    // The soft-wrap layout is kept in the textarea's cache across frames:
+    // an unchanged document is not laid out again, and an edit lays out the
+    // rows it changed. The gutter can widen with the line count, so the
+    // width the input loop wrapped at may no longer be the text width.
+    // Without wrapping the cache is left empty, which releases the layout
+    // and the copy of the document a wrapped frame kept.
+    let mut wrap_cache = if opts.wrap {
+        std::mem::take(&mut ta.wrap_cache)
+    } else {
+        TextareaWrapCache::default()
+    };
+    let build = |lines: &[String]| editor_visual_lines(lines, text_w, tab_width);
     let vlines = opts.wrap.then(|| {
         ta.wrap_width = Some(text_w);
-        match vlines {
-            Some(map) if text_w == pre_text_w => map,
-            _ => editor_visual_lines(&ta.lines, text_w, tab_width),
+        let mut layout_current = input.layout_current && text_w == pre_text_w;
+        TextareaWrap {
+            key: wrap_key(text_w),
+            rows: &build,
         }
+        .layout(&mut wrap_cache, &mut layout_current, &ta.lines)
     });
     let cursor = (ta.cursor_row, ta.cursor_col);
-    let (cursor_vrow, _) = match &vlines {
+    let (cursor_vrow, _) = match vlines {
         Some(map) => visual_cursor(ta, map),
         None => cursor,
     };
-    let total = vlines.as_ref().map_or(line_count, Vec::len);
+    let total = vlines.map_or(line_count, <[TextareaVLine]>::len);
 
     // Follow the cursor when it moved or the text changed; otherwise keep
     // the viewport so the wheel can scroll away from the cursor.
-    let follow =
-        state.last_cursor != Some(cursor) || pre_lines.is_some() || layout.wrap != opts.wrap;
+    let follow = state.last_cursor != Some(cursor) || input.edit_events || layout.wrap != opts.wrap;
     let (_interaction_id, mut response) = ctx.begin_widget_interaction(focused);
     if follow {
         if cursor_vrow < ta.scroll_offset {
@@ -669,7 +690,7 @@ fn render_code_editor(
 
     let scroll = ta.scroll_offset;
     let end = (scroll + rows).min(total);
-    let logical = match &vlines {
+    let logical = match vlines {
         Some(map) if end > scroll => map[scroll].logical_row..map[end - 1].logical_row + 1,
         Some(_) => 0..0,
         None => scroll..end,
@@ -706,7 +727,7 @@ fn render_code_editor(
         Constraints::default().w(width).h(height),
     );
     for vrow in scroll..end {
-        let (row, start, count, first_segment) = match &vlines {
+        let (row, start, count, first_segment) = match vlines {
             Some(map) => {
                 let line = &map[vrow];
                 let first = vrow == 0 || map[vrow - 1].logical_row != line.logical_row;
@@ -763,8 +784,8 @@ fn render_code_editor(
     ctx.commands.push(Command::EndContainer);
     ctx.rollback.last_text_idx = None;
 
-    response.changed =
-        pre_lines.is_some_and(|before| state.textarea.lines != before) || a11y_changed;
+    state.textarea.wrap_cache = wrap_cache;
+    response.changed = input.changed || a11y_changed;
     if let Some(begin) = a11y {
         ctx.a11y_end_textarea(begin, &state.textarea);
     }

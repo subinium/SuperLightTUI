@@ -31,6 +31,10 @@ struct ActiveSession {
     id: u64,
     owner: std::thread::ThreadId,
     snapshot: SessionSnapshot,
+    /// The panic hook already wrote this session's exit sequence. Its guard
+    /// must not write it a second time while unwinding: that landed after
+    /// the panic report and could pop one keyboard mode too many.
+    restored_by_panic_hook: bool,
 }
 
 static ACTIVE_SESSIONS: std::sync::Mutex<Vec<ActiveSession>> = std::sync::Mutex::new(Vec::new());
@@ -47,8 +51,18 @@ pub(super) fn register_active_session(snapshot: SessionSnapshot) -> u64 {
             id,
             owner: std::thread::current().id(),
             snapshot,
+            restored_by_panic_hook: false,
         });
     id
+}
+
+fn restored_by_panic_hook(id: u64) -> bool {
+    ACTIVE_SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rfind(|session| session.id == id)
+        .is_some_and(|session| session.restored_by_panic_hook)
 }
 
 pub(super) fn update_active_session(id: u64, snapshot: SessionSnapshot) {
@@ -74,6 +88,7 @@ pub(super) fn unregister_active_session(id: u64) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn active_session_snapshot() -> Option<SessionSnapshot> {
     ACTIVE_SESSIONS
         .lock()
@@ -113,10 +128,7 @@ impl TerminalSessionGuard {
         *CELL_PIXEL_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = CellPixelCache::default();
-        let raw_mode_owned = raw_mode_is_acquired(terminal::is_raw_mode_enabled()?);
-        if raw_mode_owned {
-            terminal::enable_raw_mode()?;
-        }
+        let raw_mode_owned = enter_session_raw_mode()?;
 
         // Issue #448: the Kitty keyboard push waits for the capability probe
         // below, so the guard starts without it.
@@ -183,15 +195,19 @@ impl TerminalSessionGuard {
         if self.harness {
             return;
         }
-        let _ = write_session_exit(
-            stdout,
-            self.mode,
-            inline_reserved,
-            self.mouse_mode,
-            self.kitty_keyboard,
-        );
-        if self.raw_mode_owned {
-            let _ = terminal::disable_raw_mode();
+        // An unwinding panic runs the panic hook first, which restores this
+        // session and prints its report. Only the bookkeeping is left then.
+        if !self.registry_id.is_some_and(restored_by_panic_hook) {
+            let _ = write_session_exit(
+                stdout,
+                self.mode,
+                inline_reserved,
+                self.mouse_mode,
+                self.kitty_keyboard,
+            );
+            if self.raw_mode_owned {
+                let _ = terminal::disable_raw_mode();
+            }
         }
         if let Some(id) = self.registry_id {
             unregister_active_session(id);
@@ -214,10 +230,6 @@ impl Drop for TerminalSessionGuard {
         let mut stdout = io::stdout();
         self.restore(&mut stdout, false);
     }
-}
-
-pub(super) fn raw_mode_is_acquired(raw_mode_was_enabled: bool) -> bool {
-    !raw_mode_was_enabled
 }
 
 pub(super) fn write_session_enter(
@@ -397,18 +409,31 @@ pub(super) fn write_session_exit(
     write_session_cleanup(stdout, mode, inline_reserved)
 }
 
+/// Sessions the panic hook must restore, newest first, each marked as
+/// restored so its guard does not repeat the exit sequence while unwinding.
 pub(super) fn panic_cleanup_snapshots(aborting: bool) -> Vec<SessionSnapshot> {
-    if aborting {
-        ACTIVE_SESSIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .rev()
-            .map(|session| session.snapshot)
-            .collect()
-    } else {
-        active_session_snapshot().into_iter().collect()
+    let current = std::thread::current().id();
+    let mut sessions = ACTIVE_SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut snapshots = Vec::new();
+    for session in sessions.iter_mut().rev() {
+        // A session already restored by an earlier panic is not restored
+        // again by a second one (a panic while unwinding, or on a later
+        // frame of a session whose owner caught the first).
+        if session.restored_by_panic_hook {
+            continue;
+        }
+        if aborting || session.owner == current {
+            session.restored_by_panic_hook = true;
+            snapshots.push(session.snapshot);
+            if !aborting {
+                // Unwinding restores only this thread's newest session.
+                break;
+            }
+        }
     }
+    snapshots
 }
 
 /// Unwind restores this thread's session; process abort restores every active

@@ -255,6 +255,199 @@ mod rich_log_tests {
     }
 }
 
+/// Order-sensitive 64-bit content fingerprint that can absorb its input in
+/// pieces: feeding `a` then `b` gives the same value as feeding `a + b`.
+///
+/// The markdown caches use it to recognise text they have already parsed
+/// without keeping a second copy of it, and to extend the fingerprint of a
+/// stream's finished lines as more of them arrive. It is not a cryptographic
+/// hash; equal fingerprints of equal-length text are treated as equal text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContentFingerprint {
+    state: u64,
+    /// Up to seven bytes that have not filled a word yet.
+    pending: u64,
+    pending_len: u32,
+    len: u64,
+}
+
+impl ContentFingerprint {
+    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    const MULTIPLIER: u64 = 0xD6E8_FEB8_6659_FD93;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Self::SEED,
+            pending: 0,
+            pending_len: 0,
+            len: 0,
+        }
+    }
+
+    /// Fingerprint of `bytes` fed in one piece.
+    pub(crate) fn of(bytes: &[u8]) -> u64 {
+        let mut fingerprint = Self::new();
+        fingerprint.write(bytes);
+        fingerprint.finish()
+    }
+
+    /// Multiply to 128 bits and fold the halves together, so every input bit
+    /// reaches every output bit in one step.
+    fn mix(state: u64, word: u64) -> u64 {
+        let wide = u128::from(state ^ word) * u128::from(Self::MULTIPLIER);
+        (wide as u64) ^ ((wide >> 64) as u64)
+    }
+
+    pub(crate) fn write(&mut self, mut bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        // Top up a partly filled word first so the word boundaries, and with
+        // them the result, do not depend on how the input was split.
+        while self.pending_len > 0 {
+            let Some((&byte, rest)) = bytes.split_first() else {
+                return;
+            };
+            self.pending |= u64::from(byte) << (8 * self.pending_len);
+            self.pending_len += 1;
+            bytes = rest;
+            if self.pending_len == 8 {
+                self.state = Self::mix(self.state, self.pending);
+                self.pending = 0;
+                self.pending_len = 0;
+            }
+        }
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.state = Self::mix(self.state, u64::from_le_bytes(*word));
+        }
+        for &byte in rest {
+            self.pending |= u64::from(byte) << (8 * self.pending_len);
+            self.pending_len += 1;
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        Self::mix(Self::mix(self.state, self.pending), self.len)
+    }
+}
+
+/// The theme colors a parsed markdown document depends on. A parse is reused
+/// only while all of them are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkdownThemeKey {
+    text: crate::style::Color,
+    text_dim: crate::style::Color,
+    accent: crate::style::Color,
+    secondary: crate::style::Color,
+    primary: crate::style::Color,
+    border: crate::style::Color,
+    syntax: crate::style::SyntaxPalette,
+}
+
+impl MarkdownThemeKey {
+    pub(crate) fn of(theme: &crate::style::Theme) -> Self {
+        Self {
+            text: theme.text,
+            text_dim: theme.text_dim,
+            accent: theme.accent,
+            secondary: theme.secondary,
+            primary: theme.primary,
+            border: theme.border,
+            syntax: theme.syntax,
+        }
+    }
+}
+
+/// One token of a code line colored by the keyword fallback highlighter.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CodeSpan {
+    pub(crate) text: String,
+    /// `None` keeps the inherited text color.
+    pub(crate) fg: Option<crate::style::Color>,
+    pub(crate) italic: bool,
+}
+
+/// One parsed line of a [`StreamingMarkdownState`], ready to be recorded.
+///
+/// The typing cursor is not part of it: it blinks, and it only ever follows
+/// the last line, so it is added while recording.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StreamOp {
+    /// A single run of text in one style.
+    Styled(String, Style),
+    /// An empty line.
+    Blank,
+    /// A row of differently styled runs.
+    Line(Vec<(String, Style)>),
+    /// A line inside a code fence, already split into colored tokens.
+    Code(Vec<CodeSpan>),
+}
+
+/// What [`Context::streaming_markdown`](crate::Context::streaming_markdown)
+/// keeps between frames so a frame only parses text it has not seen.
+///
+/// Lines that end in a newline never change when more text is appended, so
+/// their parsed form is kept and only the unfinished last line is parsed
+/// again. The two fingerprints tie the kept lines to the bytes they came
+/// from: `content` is a public field, and a caller may replace or edit it
+/// without going through `push`.
+pub(crate) struct StreamingMarkdownCache {
+    /// One entry per line of the parsed content.
+    pub(crate) ops: Vec<StreamOp>,
+    pub(crate) theme: Option<MarkdownThemeKey>,
+    /// Length of the content `ops` was parsed from.
+    pub(crate) content_len: usize,
+    /// Bytes covered by newline-terminated lines.
+    pub(crate) complete_len: usize,
+    /// `ops[..complete_ops]` are the lines within `complete_len`.
+    pub(crate) complete_ops: usize,
+    /// Fingerprint of `content[..complete_len]`.
+    pub(crate) complete_fingerprint: ContentFingerprint,
+    /// Fingerprint of `content[complete_len..]`, the unfinished last line.
+    pub(crate) tail_fingerprint: u64,
+    /// Code-fence state after the complete lines.
+    pub(crate) complete_in_code_block: bool,
+    pub(crate) complete_code_block_lang: String,
+    /// Code-fence state at the end of the content.
+    pub(crate) in_code_block: bool,
+    pub(crate) code_block_lang: String,
+}
+
+impl Default for StreamingMarkdownCache {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(),
+            theme: None,
+            content_len: 0,
+            complete_len: 0,
+            complete_ops: 0,
+            complete_fingerprint: ContentFingerprint::new(),
+            tail_fingerprint: ContentFingerprint::of(&[]),
+            complete_in_code_block: false,
+            complete_code_block_lang: String::new(),
+            in_code_block: false,
+            code_block_lang: String::new(),
+        }
+    }
+}
+
+impl Clone for StreamingMarkdownCache {
+    /// A clone starts without the parsed lines: they are derived from the
+    /// content, and the first frame that renders the clone rebuilds them.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for StreamingMarkdownCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingMarkdownCache")
+            .field("lines", &self.ops.len())
+            .field("content_len", &self.content_len)
+            .field("complete_len", &self.complete_len)
+            .finish_non_exhaustive()
+    }
+}
+
 /// State for a streaming text display.
 ///
 /// Accumulates text chunks as they arrive from an LLM stream.
@@ -350,6 +543,12 @@ impl Default for StreamingTextState {
 ///
 /// Accumulates markdown chunks as they arrive from an LLM stream.
 /// Pass to [`Context::streaming_markdown`](crate::Context::streaming_markdown) each frame.
+///
+/// The state also keeps the parsed form of the lines it has already
+/// rendered, so a frame parses only what was appended since the previous
+/// one. That copy is several times the size of `content` (around ten times
+/// for text that is mostly short code tokens) and is released by
+/// [`start`](Self::start) and [`clear`](Self::clear).
 #[derive(Debug, Clone)]
 pub struct StreamingMarkdownState {
     /// The accumulated markdown content.
@@ -367,6 +566,8 @@ pub struct StreamingMarkdownState {
     /// Monotonic content version, bumped on every content mutation
     /// (`push` / `start` / `clear`). See [`StreamingMarkdownState::version`].
     pub(crate) version: u64,
+    /// Parsed lines of `content`, reused across frames.
+    pub(crate) cache: StreamingMarkdownCache,
 }
 
 impl StreamingMarkdownState {
@@ -380,6 +581,7 @@ impl StreamingMarkdownState {
             in_code_block: false,
             code_block_lang: String::new(),
             version: 0,
+            cache: StreamingMarkdownCache::default(),
         }
     }
 
@@ -398,6 +600,7 @@ impl StreamingMarkdownState {
         self.in_code_block = false;
         self.code_block_lang.clear();
         self.version = self.version.wrapping_add(1);
+        self.cache = StreamingMarkdownCache::default();
     }
 
     /// Mark the stream as complete (hides the typing cursor).
@@ -414,6 +617,7 @@ impl StreamingMarkdownState {
         self.in_code_block = false;
         self.code_block_lang.clear();
         self.version = self.version.wrapping_add(1);
+        self.cache = StreamingMarkdownCache::default();
     }
 
     /// Monotonic version counter, bumped on every content mutation
@@ -440,6 +644,46 @@ impl StreamingMarkdownState {
 impl Default for StreamingMarkdownState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod content_fingerprint_tests {
+    use super::ContentFingerprint;
+
+    #[test]
+    fn fingerprint_does_not_depend_on_how_the_input_is_split() {
+        let text: Vec<u8> = (0..257u32).map(|i| (i * 31 + 7) as u8).collect();
+        let whole = ContentFingerprint::of(&text);
+        for split in 0..=text.len() {
+            let mut pieces = ContentFingerprint::new();
+            pieces.write(&text[..split]);
+            pieces.write(&text[split..]);
+            assert_eq!(pieces.finish(), whole, "split at {split}");
+        }
+        let mut bytewise = ContentFingerprint::new();
+        for byte in &text {
+            bytewise.write(std::slice::from_ref(byte));
+        }
+        assert_eq!(bytewise.finish(), whole);
+    }
+
+    #[test]
+    fn fingerprint_tells_apart_edits_reorderings_and_lengths() {
+        let base = ContentFingerprint::of(b"streaming markdown content");
+        assert_eq!(base, ContentFingerprint::of(b"streaming markdown content"));
+        assert_ne!(base, ContentFingerprint::of(b"streaming markdown Content"));
+        assert_ne!(base, ContentFingerprint::of(b"markdown streaming content"));
+        assert_ne!(
+            base,
+            ContentFingerprint::of(b"streaming markdown content\0")
+        );
+        // Trailing zero bytes change the length, not the pending word.
+        assert_ne!(ContentFingerprint::of(b""), ContentFingerprint::of(b"\0"));
+        assert_ne!(
+            ContentFingerprint::of(b"\0"),
+            ContentFingerprint::of(b"\0\0")
+        );
     }
 }
 

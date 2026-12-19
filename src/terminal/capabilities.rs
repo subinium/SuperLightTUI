@@ -35,6 +35,7 @@ use super::*;
 /// # });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlitterSupport {
     /// `▀` upper-half block — available on any ANSI terminal.
     pub half: bool,
@@ -78,6 +79,7 @@ impl Default for BlitterSupport {
 /// # });
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// 24-bit color confirmed (XTGETTCAP `Tc`/`RGB` or `COLORTERM`).
     pub truecolor: bool,
@@ -114,6 +116,7 @@ pub struct Capabilities {
 ///
 /// Available since `0.21.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Blitter {
     /// Kitty graphics protocol (highest fidelity).
     Kitty,
@@ -159,7 +162,7 @@ impl Capabilities {
 }
 
 /// Return the process-global negotiated [`Capabilities`], probing the terminal
-/// exactly once on first call and caching the result.
+/// on the first call and caching the result.
 ///
 /// On an identified direct terminal, the probe issues the Kitty keyboard
 /// query (`CSI ? u`), DA1 (`CSI c`), DA2 (`CSI > c`), the Kitty graphics
@@ -171,15 +174,85 @@ impl Capabilities {
 /// `SLT_FORCE_TERMINAL_QUERIES=1` to opt in or
 /// `SLT_DISABLE_TERMINAL_QUERIES=1` to disable all terminal queries. Repeated
 /// calls are free.
+///
+/// The run loops probe at session start, so most applications never need to
+/// call this before `run`. It is safe to do so: a call made while the
+/// terminal is not in raw mode switches it to raw mode for the duration of the
+/// probe and restores the previous mode afterwards, so replies are read
+/// instead of being echoed or left behind as input. If raw mode cannot be
+/// enabled the queries are not sent, the environment-based result is returned
+/// without being cached, and the next call probes again. When stdout is not a
+/// terminal the conservative default is returned.
+///
+/// Like every terminal query, the probe must not run concurrently with another
+/// reader of stdin, or with a session starting on another thread.
 #[cfg(feature = "crossterm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "crossterm")))]
 pub fn capabilities() -> Capabilities {
     use std::sync::OnceLock;
-    if !io::stdout().is_terminal() {
+    static CACHE: CapabilityCache = CapabilityCache::new();
+    static STDOUT_IS_TERMINAL: OnceLock<bool> = OnceLock::new();
+
+    // The run loop reads the snapshot every frame: the settled result comes
+    // first so that path costs one atomic load and no `isatty` syscall.
+    if let Some(caps) = CACHE.get() {
+        return caps;
+    }
+    if !*STDOUT_IS_TERMINAL.get_or_init(|| io::stdout().is_terminal()) {
         return Capabilities::default();
     }
-    static CACHED: OnceLock<Capabilities> = OnceLock::new();
-    *CACHED.get_or_init(probe_capabilities)
+    CACHE.resolve(probe_capabilities)
+}
+
+/// Outcome of one [`probe_capabilities`] run.
+#[cfg(feature = "crossterm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CapabilityProbe {
+    pub(super) capabilities: Capabilities,
+    /// `false` when the queries were due but could not be sent. Such a result
+    /// only reflects the environment and must not be kept: a later probe can
+    /// still learn what the terminal supports.
+    pub(super) settled: bool,
+}
+
+/// Process-wide cache behind [`capabilities()`]: keeps the first settled probe.
+#[cfg(feature = "crossterm")]
+pub(super) struct CapabilityCache {
+    settled: std::sync::OnceLock<Capabilities>,
+    /// One probe at a time: concurrent first calls must not interleave their
+    /// queries on the terminal.
+    probing: std::sync::Mutex<()>,
+}
+
+#[cfg(feature = "crossterm")]
+impl CapabilityCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            settled: std::sync::OnceLock::new(),
+            probing: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<Capabilities> {
+        self.settled.get().copied()
+    }
+
+    /// Return the settled capabilities, running `probe` when there are none
+    /// yet. An unsettled probe result is returned but not kept.
+    pub(super) fn resolve(&self, probe: impl FnOnce() -> CapabilityProbe) -> Capabilities {
+        let _probing = self
+            .probing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(caps) = self.get() {
+            return caps;
+        }
+        let outcome = probe();
+        if outcome.settled {
+            let _ = self.settled.set(outcome.capabilities);
+        }
+        outcome.capabilities
+    }
 }
 
 /// Send DA1/DA2/XTGETTCAP and parse the replies into a [`Capabilities`].
@@ -188,57 +261,79 @@ pub fn capabilities() -> Capabilities {
 /// corresponding flag at its default. The total stdin wait is bounded to keep
 /// startup latency within the same budget as the existing OSC 11 query.
 #[cfg(feature = "crossterm")]
-pub(super) fn probe_capabilities() -> Capabilities {
+pub(super) fn probe_capabilities() -> CapabilityProbe {
     let mut caps = Capabilities::default();
+    let mut settled = true;
     if automatic_terminal_queries_allowed() {
-        // Total stdin wait is bounded to ≤180ms (90 + 30 + 30 + 30) so a
-        // silent terminal cannot stall startup beyond a small multiple of the
-        // existing OSC-11 budget. A responsive terminal replies in well under
-        // 10ms per query, so the common path adds negligible latency.
-        // DA1 then DA2 in one write — both terminate with `c`, so a single
-        // DA-aware read drains both replies (in order) when supported.
-        // The Kitty keyboard query `CSI ? u` is sent in the same write, ahead
-        // of DA1, so the DA1 reply doubles as its "unsupported" sentinel.
-        if let Some(resp) = read_da_response(Duration::from_millis(90)) {
-            parse_da1(&resp, &mut caps);
-            parse_da2(&resp, &mut caps);
-            caps.kitty_keyboard = parse_kitty_keyboard_reply(&resp).is_some();
-        }
-
-        // Kitty graphics query: APC G a=q (query) with a 1×1 RGB direct
-        // payload. Base64 of three zero bytes = "AAAA".
-        if let Some(resp) = read_osc_response(
-            "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
-            Duration::from_millis(30),
-            &[b"\x1b_G"],
-        ) {
-            parse_kitty_graphics_ack(&resp, &mut caps);
-        }
-
-        // XTGETTCAP for the `Tc` (truecolor) capname: `Tc` -> hex "5463".
-        if let Some(resp) = read_osc_response(
-            "\x1bP+q5463\x1b\\",
-            Duration::from_millis(30),
-            &[b"\x1bP1+r", b"\x1bP0+r"],
-        ) {
-            parse_xtgettcap_truecolor(&resp, &mut caps);
-        }
-
-        // DECRQM for synchronized output (mode ?2026): CSI ? 2026 $ p.
-        if let Some(resp) = read_decrpm_response(Duration::from_millis(30)) {
-            match parse_decrpm_sync_output(&resp) {
-                Some(true) => {
-                    caps.sync_output = true;
-                    let _ = SYNC_OUTPUT_RESOLUTION.set(SyncOutputResolution::Supported);
-                }
-                Some(false) => {
-                    let _ = SYNC_OUTPUT_RESOLUTION.set(SyncOutputResolution::Unsupported);
-                }
-                None => {}
-            }
+        // One borrow of raw mode spans all four queries, so no reply can
+        // arrive in canonical mode between two of them.
+        match QueryRawMode::acquire() {
+            Some(_raw_mode) => query_capabilities(&mut caps),
+            None => settled = false,
         }
     }
+    apply_environment_capabilities(&mut caps);
+    CapabilityProbe {
+        capabilities: caps,
+        settled,
+    }
+}
 
+/// Run the startup queries and fold their replies into `caps`.
+#[cfg(feature = "crossterm")]
+fn query_capabilities(caps: &mut Capabilities) {
+    // Total stdin wait is bounded to ≤180ms (90 + 30 + 30 + 30) so a
+    // silent terminal cannot stall startup beyond a small multiple of the
+    // existing OSC-11 budget. A responsive terminal replies in well under
+    // 10ms per query, so the common path adds negligible latency.
+    // DA1 then DA2 in one write — both terminate with `c`, so a single
+    // DA-aware read drains both replies (in order) when supported.
+    // The Kitty keyboard query `CSI ? u` is sent in the same write, ahead
+    // of DA1, so the DA1 reply doubles as its "unsupported" sentinel.
+    if let Some(resp) = read_da_response(Duration::from_millis(90)) {
+        parse_da1(&resp, caps);
+        parse_da2(&resp, caps);
+        caps.kitty_keyboard = parse_kitty_keyboard_reply(&resp).is_some();
+    }
+
+    // Kitty graphics query: APC G a=q (query) with a 1×1 RGB direct
+    // payload. Base64 of three zero bytes = "AAAA".
+    if let Some(resp) = read_osc_response(
+        "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+        Duration::from_millis(30),
+        &[b"\x1b_G"],
+    ) {
+        parse_kitty_graphics_ack(&resp, caps);
+    }
+
+    // XTGETTCAP for the `Tc` (truecolor) capname: `Tc` -> hex "5463".
+    if let Some(resp) = read_osc_response(
+        "\x1bP+q5463\x1b\\",
+        Duration::from_millis(30),
+        &[b"\x1bP1+r", b"\x1bP0+r"],
+    ) {
+        parse_xtgettcap_truecolor(&resp, caps);
+    }
+
+    // DECRQM for synchronized output (mode ?2026): CSI ? 2026 $ p.
+    if let Some(resp) = read_decrpm_response(Duration::from_millis(30)) {
+        match parse_decrpm_sync_output(&resp) {
+            Some(true) => {
+                caps.sync_output = true;
+                let _ = SYNC_OUTPUT_RESOLUTION.set(SyncOutputResolution::Supported);
+            }
+            Some(false) => {
+                let _ = SYNC_OUTPUT_RESOLUTION.set(SyncOutputResolution::Unsupported);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Fill in what the environment says about the terminal and apply the
+/// `SLT_DISABLE_*` overrides, on top of whatever the queries confirmed.
+#[cfg(feature = "crossterm")]
+fn apply_environment_capabilities(caps: &mut Capabilities) {
     // Env precedence chain stays authoritative for truecolor: a positive
     // COLORTERM/TERM signal confirms it even when the probe is silent.
     if matches!(ColorDepth::detect(), ColorDepth::TrueColor) {
@@ -278,8 +373,6 @@ pub(super) fn probe_capabilities() -> Capabilities {
     if force_env_enabled("SLT_DISABLE_KITTY_KEYBOARD") {
         caps.kitty_keyboard = false;
     }
-
-    caps
 }
 
 /// Whether to push the Kitty keyboard protocol at session enter (issue #448).

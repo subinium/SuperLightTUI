@@ -21,6 +21,59 @@ fn text_input_shows_matched_suggestions_for_prefix() {
     assert_eq!(input.matched_suggestions().len(), 2);
 }
 
+/// Accepting a suggestion goes through the same normalization as typing or
+/// `set_value`: it cannot smuggle a line break or exceed `max_length`.
+#[test]
+fn accepted_suggestion_respects_max_length_and_single_line() {
+    for accept in [KeyCode::Tab, KeyCode::Enter] {
+        let mut backend = TestBackend::new(40, 10);
+        let mut input = TextInputState::new().max_length(7);
+        input.set_suggestions(vec!["apple\npie and more".into()]);
+
+        let events = EventBuilder::new().key('a').key_code(accept).build();
+        backend.run_with_events(events, |ui| {
+            let _ = ui.text_input(&mut input);
+        });
+
+        assert_eq!(input.value, "apple p");
+        assert_eq!(input.cursor, 7);
+    }
+}
+
+/// With no matching suggestion there is no popup to dismiss, so Esc is left
+/// for the app instead of being swallowed by the field.
+#[test]
+fn esc_is_not_consumed_when_no_suggestion_popup_is_showing() {
+    let mut backend = TestBackend::new(40, 10);
+    let mut input = TextInputState::new();
+    input.set_suggestions(vec!["apple".into()]);
+
+    // "x" matches nothing: the popup stays closed.
+    backend.run_with_events(EventBuilder::new().key('x').build(), |ui| {
+        let _ = ui.text_input(&mut input);
+    });
+    let mut escaped = false;
+    backend.run_with_events(EventBuilder::new().key_code(KeyCode::Esc).build(), |ui| {
+        let _ = ui.text_input(&mut input);
+        escaped = ui.key_code(KeyCode::Esc);
+    });
+    assert!(escaped, "Esc reaches the app when no popup is open");
+
+    // With the popup open, the first Esc dismisses it and is consumed.
+    let mut input = TextInputState::new();
+    input.set_suggestions(vec!["apple".into()]);
+    backend.run_with_events(EventBuilder::new().key('a').build(), |ui| {
+        let _ = ui.text_input(&mut input);
+    });
+    let mut escaped = false;
+    backend.run_with_events(EventBuilder::new().key_code(KeyCode::Esc).build(), |ui| {
+        let _ = ui.text_input(&mut input);
+        escaped = ui.key_code(KeyCode::Esc);
+    });
+    assert!(!escaped, "Esc is consumed while it dismisses the popup");
+    assert!(!input.show_suggestions);
+}
+
 #[test]
 fn text_input_tab_accepts_top_suggestion() {
     let mut backend = TestBackend::new(40, 10);

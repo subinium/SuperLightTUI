@@ -28,7 +28,9 @@ impl Binding {
     /// its modifiers satisfy [`Binding::modifiers`]:
     ///
     /// - `modifiers: None` requires that **no** modifiers are held (so a plain
-    ///   `q` binding does not fire on `Ctrl+q`).
+    ///   `q` binding does not fire on `Ctrl+q`). `SHIFT` is ignored for
+    ///   [`KeyCode::Char`] keys: the character already encodes it, and
+    ///   terminals report `G` as `Char('G')` with `SHIFT` set.
     /// - `modifiers: Some(mods)` requires that *at least* every modifier in
     ///   `mods` is held, matching the lenient semantics of
     ///   [`Context::key_mod`](crate::Context::key_mod).
@@ -68,7 +70,17 @@ impl Binding {
             return false;
         }
         match self.modifiers {
-            None | Some(KeyModifiers::NONE) => key.modifiers == KeyModifiers::NONE,
+            None | Some(KeyModifiers::NONE) => {
+                // Same normalization as `Context::shortcut`: a shifted
+                // character arrives as the character itself (`G`, `?`) with
+                // SHIFT set, so SHIFT says nothing more for `Char` keys.
+                let held = if matches!(key.code, KeyCode::Char(_)) {
+                    KeyModifiers(key.modifiers.0 & !KeyModifiers::SHIFT.0)
+                } else {
+                    key.modifiers
+                };
+                held == KeyModifiers::NONE
+            }
             Some(mods) => key.modifiers.contains(mods),
         }
     }
@@ -326,8 +338,16 @@ fn display_for_mod_char(mods: KeyModifiers, key: char) -> String {
 /// [`Context::publish_keymap`](crate::Context::publish_keymap) in your render
 /// method:
 ///
-/// ```ignore
-/// ctx.publish_keymap("my_widget", MyState::key_help(&state));
+/// ```
+/// # use slt::keymap::WidgetKeyHelp;
+/// # struct MyState;
+/// # impl WidgetKeyHelp for MyState {
+/// #     fn key_help(&self) -> &'static [(&'static str, &'static str)] { &[("r", "reset")] }
+/// # }
+/// # let state = MyState;
+/// # slt::TestBackend::new(40, 4).render(|ui| {
+/// ui.publish_keymap("my_widget", MyState::key_help(&state));
+/// # });
 /// ```
 ///
 /// In other words, this trait is the same shape as `std::fmt::Display`: zero
@@ -466,6 +486,24 @@ mod dispatch_tests {
         assert!(!binding.matches(&key_event(KeyCode::Char('x'), KeyModifiers::NONE)));
         // Plain binding rejects a modified press of the same key.
         assert!(!binding.matches(&key_event(KeyCode::Char('q'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn plain_char_binding_ignores_shift_but_not_other_modifiers() {
+        // The native parser reports `G` as `Char('G')` + SHIFT, so a binding
+        // made with `bind('G', ..)` has to accept that press.
+        let km = KeyMap::new().bind('G', "Bottom").bind('?', "Help");
+        let shift_alt = KeyModifiers(KeyModifiers::SHIFT.0 | KeyModifiers::ALT.0);
+        for (binding, ch) in km.bindings.iter().zip(['G', '?']) {
+            assert!(binding.matches(&key_event(KeyCode::Char(ch), KeyModifiers::SHIFT)));
+            assert!(binding.matches(&key_event(KeyCode::Char(ch), KeyModifiers::NONE)));
+            assert!(!binding.matches(&key_event(KeyCode::Char(ch), shift_alt)));
+            assert!(!binding.matches(&key_event(KeyCode::Char(ch), KeyModifiers::CONTROL)));
+        }
+
+        // Non-character keys keep exact matching: Shift+Tab is a different key.
+        let km = KeyMap::new().bind_code(KeyCode::Tab, "Next");
+        assert!(!km.bindings[0].matches(&key_event(KeyCode::Tab, KeyModifiers::SHIFT)));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! to byte strings), so no re-sync was needed for the 0.29 upgrade.
 //! Copyright (c) 2019 Timon. MIT license: `LICENSE.crossterm` at the crate root.
 //! Public event types remain Crossterm types. SLT adaptations: raw-mode access,
-//! unconditional bracketed paste, and checked one-based coordinate conversion.
+//! unconditional bracketed paste, checked one-based coordinate conversion, and
+//! private CSI reports (`CSI ?`, `CSI >`, `CSI =`) that end at their final byte.
 
 use std::io;
 
@@ -187,6 +188,19 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
         b'?' => match buffer[buffer.len() - 1] {
             b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
             b'c' => return parse_csi_primary_device_attributes(buffer),
+            // SLT: any other final byte completes a private report this
+            // reader has no use for, such as a DECRPM (`CSI ? Ps ; Pm $ y`)
+            // that arrives after its probe timed out. Waiting for a `u` or a
+            // `c` swallowed every key typed until one happened to arrive.
+            0x40..=0x7E => return Err(could_not_parse_event_error()),
+            _ => None,
+        },
+        // SLT: secondary / tertiary device attributes (`CSI > ... c`,
+        // `CSI = ... c`) are never produced by a key. Hold the report until
+        // its final byte and drop it whole, instead of rejecting the prefix
+        // and letting the parameters through as typed characters.
+        b'>' | b'=' => match buffer[buffer.len() - 1] {
+            0x40..=0x7E => return Err(could_not_parse_event_error()),
             _ => None,
         },
         b'0'..=b'9' => {

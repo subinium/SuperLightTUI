@@ -103,15 +103,11 @@ pub(super) fn overlay_legend_row(
 pub(super) fn build_y_tick_row_map(
     ticks: &[f64],
     labels: Option<&[String]>,
+    step: f64,
     y_min: f64,
     y_max: f64,
     plot_height: usize,
 ) -> Vec<(usize, String)> {
-    let step = if ticks.len() > 1 {
-        (ticks[1] - ticks[0]).abs()
-    } else {
-        1.0
-    };
     ticks
         .iter()
         .enumerate()

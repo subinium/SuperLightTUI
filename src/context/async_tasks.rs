@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, Sender};
 /// `Pending` is represented by `None` from the polling API; every value of
 /// this enum is terminal and delivered at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TaskOutcome<T> {
     /// The future returned normally.
     Completed(T),

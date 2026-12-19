@@ -8,7 +8,11 @@ impl Context {
     ///
     /// Single-date mode is the default. Opt into range selection with
     /// [`CalendarState::with_range`] and an optional `HH:MM` time row with
-    /// [`CalendarState::with_time`].
+    /// [`CalendarState::with_time`]. The time row is display-only: no key is
+    /// bound to it, so set the time with [`CalendarState::set_time`].
+    ///
+    /// The selected date stays on the day it was picked while the calendar
+    /// pages to other months; it is highlighted only in its own month.
     ///
     /// # Keybindings (when focused)
     ///
@@ -54,10 +58,10 @@ impl Context {
 
         let month_days = CalendarState::days_in_month(state.year, state.month);
         state.cursor_day = state.cursor_day.clamp(1, month_days);
-        if let Some(day) = state.selected_day {
-            state.selected_day = Some(day.min(month_days));
-        }
-        let old_selected = state.selected_day;
+        // Adopt a `selected_day` assigned through the public field while the
+        // month it was assigned in is still the one displayed.
+        state.sync_selection();
+        let old_selected = state.selection();
         let old_anchor = state.anchor;
         let old_extent = state.extent;
         let old_time = (state.hour, state.minute);
@@ -105,7 +109,7 @@ impl Context {
                                 state.set_anchor_to_cursor();
                             }
                         } else {
-                            state.selected_day = Some(state.cursor_day);
+                            state.select_cursor();
                         }
                         consumed_indices.push(i);
                     }
@@ -117,16 +121,27 @@ impl Context {
 
         if let Some((rect, clicks)) = self.left_clicks_for_interaction(interaction_id) {
             let mut consumed = Vec::new();
+            // Header row: `◀ <title> ▶`, laid out with the themed gap. The
+            // next-month arrow follows the title; it is not right-aligned, and
+            // the calendar's own rect stretches to its parent's width.
+            let header_gap = self.theme.spacing.xs();
             for (i, mouse) in clicks {
                 let rel_x = mouse.x.saturating_sub(rect.x);
                 let rel_y = mouse.y.saturating_sub(rect.y);
                 if rel_y == 0 {
+                    // The click refers to the header as it was drawn, so the
+                    // arrow column is recomputed per click: an earlier click
+                    // in the same batch may already have changed the month.
+                    let title_width = crate::width::unicode_width(&calendar_title(state)) as u32;
+                    let next_x = 1 + header_gap + title_width + header_gap;
                     if rel_x <= 2 {
                         state.prev_month();
                         consumed.push(i);
                         continue;
                     }
-                    if rel_x + 3 >= rect.width {
+                    // The arrow cell plus one cell either side, mirroring the
+                    // three-cell target of the previous-month arrow.
+                    if rel_x + 1 >= next_x && rel_x <= next_x + 1 {
                         state.next_month();
                         consumed.push(i);
                         continue;
@@ -162,21 +177,14 @@ impl Context {
                         state.set_anchor_to_cursor();
                     }
                 } else {
-                    state.selected_day = Some(day);
+                    state.select_cursor();
                 }
                 consumed.push(i);
             }
             self.consume_indices(consumed);
         }
 
-        let title = {
-            let month_name = calendar_month_name(state.month);
-            let mut s = String::with_capacity(16);
-            s.push_str(&state.year.to_string());
-            s.push(' ');
-            s.push_str(month_name);
-            s
-        };
+        let title = calendar_title(state);
 
         self.commands
             .push(Command::BeginContainer(BeginContainerArgs {
@@ -249,6 +257,8 @@ impl Context {
 
         let first = CalendarState::first_weekday(state.year, state.month);
         let days = CalendarState::days_in_month(state.year, state.month);
+        // The selection is a date: it is drawn only in its own month.
+        let selected = state.selection();
         for week in 0..6_u32 {
             self.commands
                 .push(Command::BeginContainer(BeginContainerArgs {
@@ -296,7 +306,7 @@ impl Context {
                     } else {
                         Style::new().fg(self.theme.text)
                     }
-                } else if state.selected_day == Some(day) {
+                } else if selected == Some(cell) {
                     Style::new()
                         .bg(self.theme.selected_bg)
                         .fg(self.theme.selected_fg)
@@ -318,12 +328,22 @@ impl Context {
 
         self.commands.push(Command::EndContainer);
         self.rollback.last_text_idx = None;
-        response.changed = state.selected_day != old_selected
+        response.changed = state.selection() != old_selected
             || state.anchor != old_anchor
             || state.extent != old_extent
             || (state.hour, state.minute) != old_time;
         response
     }
+}
+
+/// Header title for the month currently shown, e.g. `2024 May`.
+fn calendar_title(state: &CalendarState) -> String {
+    let month_name = calendar_month_name(state.month);
+    let mut title = String::with_capacity(16);
+    title.push_str(&state.year.to_string());
+    title.push(' ');
+    title.push_str(month_name);
+    title
 }
 
 fn calendar_month_name(month: u32) -> &'static str {

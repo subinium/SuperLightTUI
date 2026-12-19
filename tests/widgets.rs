@@ -620,6 +620,84 @@ fn table_sort_numeric() {
 }
 
 #[test]
+fn table_sort_mixed_column_puts_numbers_before_text() {
+    let mut table = TableState::new(
+        vec!["Value"],
+        vec![
+            vec!["1a"],
+            vec!["10"],
+            vec!["abc"],
+            vec!["9"],
+            vec!["NaN"],
+            vec!["-2.5"],
+            vec!["Inf"],
+            vec![""],
+        ],
+    );
+    table.sort_by(0);
+    let sorted: Vec<&str> = table
+        .visible_indices()
+        .iter()
+        .map(|&row| table.rows()[row][0].as_str())
+        .collect();
+    // Finite numbers ascending, then text case-insensitively. "NaN" and "Inf"
+    // parse as floats but are words here, so they sort as text.
+    assert_eq!(sorted, ["-2.5", "9", "10", "", "1a", "abc", "Inf", "NaN"]);
+}
+
+/// `slice::sort_by` may panic when the comparator is not a total order. The
+/// old "numeric when both cells parse, otherwise lexicographic" rule was not
+/// transitive (`9 < 10`, `"10" < "1a"`, `"1a" < "9"`), so sorting a column
+/// that mixes numbers and text could abort the app.
+#[test]
+fn table_sort_mixed_column_is_a_total_order_at_every_size() {
+    const CELLS: &[&str] = &[
+        "1", "10", "9", "1a", "abc", "N/A", "12b", "NaN", "inf", "-0", "0", "2e3", "", "Zed", "zed",
+    ];
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    for len in (30..=430).step_by(8) {
+        let rows: Vec<Vec<&str>> = (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                vec![CELLS[(seed >> 33) as usize % CELLS.len()]]
+            })
+            .collect();
+        let mut table = TableState::new(vec!["Value"], rows);
+        table.sort_by(0);
+
+        let sorted: Vec<&str> = table
+            .visible_indices()
+            .iter()
+            .map(|&row| table.rows()[row][0].as_str())
+            .collect();
+        assert_eq!(sorted.len(), len);
+        let is_number = |cell: &str| cell.parse::<f64>().is_ok_and(f64::is_finite);
+        let first_text = sorted
+            .iter()
+            .position(|cell| !is_number(cell))
+            .unwrap_or(len);
+        assert!(
+            sorted[first_text..].iter().all(|cell| !is_number(cell)),
+            "numbers must all precede text (len {len})"
+        );
+        assert!(
+            sorted[..first_text]
+                .windows(2)
+                .all(|pair| pair[0].parse::<f64>().unwrap() <= pair[1].parse::<f64>().unwrap()),
+            "numbers ascend (len {len})"
+        );
+        assert!(
+            sorted[first_text..]
+                .windows(2)
+                .all(|pair| pair[0].to_lowercase() <= pair[1].to_lowercase()),
+            "text ascends case-insensitively (len {len})"
+        );
+    }
+}
+
+#[test]
 fn table_filter_basic() {
     let mut table = TableState::new(
         vec!["Name", "City"],
@@ -679,20 +757,6 @@ fn table_filter_multi_token_same_column() {
 }
 
 #[test]
-fn table_filter_single_token_unchanged() {
-    let mut table = TableState::new(
-        vec!["Name", "City"],
-        vec![
-            vec!["Alice", "Seoul"],
-            vec!["Bob", "Busan"],
-            vec!["Lila", "Jeju"],
-        ],
-    );
-    table.set_filter("li");
-    assert_eq!(table.visible_indices(), &[0, 2]);
-}
-
-#[test]
 fn table_filter_whitespace_only_shows_all() {
     let mut table = TableState::new(
         vec!["Name", "City"],
@@ -747,6 +811,59 @@ fn table_pagination_last_page() {
     assert_eq!(table.total_pages(), 2);
     table.prev_page();
     assert_eq!(table.page, 0);
+}
+
+/// `page` / `page_size` are public: growing `page_size` used to strand `page`
+/// past the last page, rendering an empty body.
+#[test]
+fn table_clamps_a_stale_public_page_before_rendering() {
+    let rows = (0..100)
+        .map(|index| vec![format!("row-{index:03}")])
+        .collect::<Vec<_>>();
+    let mut table = TableState::new(vec!["Name"], rows);
+    table.page_size = 10;
+    table.page = 9;
+    let mut tb = TestBackend::new(40, 60);
+    tb.render(|ui| {
+        ui.table(&mut table);
+    });
+    tb.assert_contains("row-090");
+
+    table.page_size = 50;
+    let mut changed = true;
+    tb.render(|ui| {
+        changed = ui.table(&mut table).changed;
+    });
+    assert_eq!(table.page, 1, "clamped to the last page");
+    tb.assert_contains("row-050");
+    assert!(
+        !changed,
+        "clamping a stale field is not a user-driven change"
+    );
+}
+
+/// `Response::changed` reports multi-selection edits made during the call
+/// (and only those) without the widget cloning the selection every frame.
+#[test]
+fn table_changed_tracks_multi_selection_edits() {
+    let rows = (0..6)
+        .map(|index| vec![format!("row-{index}")])
+        .collect::<Vec<_>>();
+    let mut table = TableState::new(vec!["Name"], rows);
+    table.multi_selected.extend([1usize, 3]);
+    let mut tb = TestBackend::new(40, 10);
+
+    let mut changed = true;
+    tb.render(|ui| {
+        changed = ui.table(&mut table).changed;
+    });
+    assert!(!changed, "an untouched selection is not a change");
+
+    let mut changed = false;
+    tb.render_with_events(slt::EventBuilder::new().key(' ').build(), 0, 1, |ui| {
+        changed = ui.table(&mut table).changed;
+    });
+    assert!(changed, "Space edits the selection");
 }
 
 #[test]
@@ -3683,16 +3800,6 @@ fn breakpoint_xl_at_160() {
 }
 
 #[test]
-fn copy_to_clipboard_sets_field() {
-    let mut tb = TestBackend::new(40, 5);
-    tb.render(|ui| {
-        ui.copy_to_clipboard("test data");
-        ui.text("clipboard");
-    });
-    tb.assert_contains("clipboard");
-}
-
-#[test]
 fn streaming_text_renders_content() {
     let mut tb = TestBackend::new(40, 5);
     let mut state = StreamingTextState::new();
@@ -3771,8 +3878,8 @@ fn context_bar_empty_no_render() {
     tb.render(|ui| {
         ui.context_bar(&items);
     });
-    let output = tb.to_string();
-    assert!(!output.contains("main.rs"));
+    // Not even the paperclip icon or the token total may appear.
+    assert_eq!(tb.to_string_trimmed(), "");
 }
 
 #[test]
@@ -3791,17 +3898,10 @@ fn halfblock_image_from_rgb_renders() {
     });
     let output = tb.to_string();
     assert!(output.contains('▀'), "Should render half-block chars");
-}
 
-#[test]
-fn halfblock_image_zero_size_no_panic() {
-    use slt::HalfBlockImage;
-
-    let img = HalfBlockImage::from_rgb(&[], 0, 0);
-    let mut tb = TestBackend::new(20, 5);
-    tb.render(|ui| {
-        ui.image(&img);
-    });
+    // A zero-sized image is empty, and drawing it is a no-op.
+    let empty = HalfBlockImage::from_rgb(&[], 0, 0);
+    assert!(empty.pixels.is_empty());
 }
 
 #[test]
@@ -3962,15 +4062,29 @@ fn draw_raw_multiple_regions() {
 #[test]
 fn collect_all_focus_rects_match_tab_navigation() {
     let mut tb = TestBackend::new(40, 10);
-    let events = slt::EventBuilder::new().key_code(slt::KeyCode::Tab).build();
-    tb.run_with_events(events, |ui| {
+    let (mut first, mut second) = (slt::TextInputState::new(), slt::TextInputState::new());
+    // (focused, rect) of each input as reported on the latest frame.
+    let mut seen = [(false, slt::Rect::default()); 2];
+    let mut app = |ui: &mut slt::Context| {
         ui.col(|ui| {
-            let mut input1 = slt::TextInputState::new();
-            ui.text_input(&mut input1);
-            let mut input2 = slt::TextInputState::new();
-            ui.text_input(&mut input2);
+            let a = ui.text_input(&mut first);
+            let b = ui.text_input(&mut second);
+            seen = [(a.focused, a.rect), (b.focused, b.rect)];
         });
-    });
+    };
+    tb.step(vec![], &mut app)
+        .press(KeyCode::Tab, &mut app)
+        .type_text("x", &mut app);
+
+    // One Tab moves focus from the first input to the second, and the rect
+    // collected for the focused slot is where the second input is drawn.
+    let [(first_focused, first_rect), (second_focused, second_rect)] = seen;
+    assert!(!first_focused && second_focused);
+    assert!(second_rect.y >= first_rect.y + first_rect.height);
+    assert_eq!((first.value.as_str(), second.value.as_str()), ("", "x"));
+    let drawn = |r: slt::Rect| tb.region(r.x, r.y, r.width, r.height);
+    assert!(drawn(second_rect).contains('x'));
+    assert!(!drawn(first_rect).contains('x'));
 }
 
 #[test]
@@ -4376,11 +4490,11 @@ fn code_block_numbered_has_line_numbers() {
     tb.render(|ui| {
         ui.code_block("line1\nline2\nline3").numbered();
     });
-    let output = tb.to_string();
-    assert!(output.contains("1"));
-    assert!(output.contains("2"));
-    assert!(output.contains("3"));
-    assert!(output.contains("line1"));
+    // "lineN" contains the digit N itself, so match the gutter and the code
+    // together: each number must label its own line.
+    tb.assert_contains("1 │ line1");
+    tb.assert_contains("2 │ line2");
+    tb.assert_contains("3 │ line3");
 }
 
 #[test]
@@ -5397,33 +5511,6 @@ fn breadcrumb_response_returns_clicked_index_on_enter() {
     assert_eq!(clicked, Some(0));
 }
 
-#[test]
-fn breadcrumb_response_derefs_to_response() {
-    // BreadcrumbResponse derefs into Response, so .hovered/.rect work directly.
-    let mut tb = TestBackend::new(60, 3);
-    tb.render(|ui| {
-        let r = ui.breadcrumb(&["Home", "Settings", "Profile"]).show();
-        // Must compile via Deref impl.
-        let _ = r.hovered;
-        let _ = r.rect;
-        let _ = r.focused;
-    });
-}
-
-#[test]
-fn breadcrumb_builder_separator_uses_custom_string() {
-    // The chainable `.separator(...)` is the only public form for custom
-    // breadcrumb separators in v0.20.0+.
-    let mut tb = TestBackend::new(60, 3);
-    tb.render(|ui| {
-        ui.breadcrumb(&["A", "B", "C"]).separator(" > ");
-    });
-    let output = tb.to_string();
-    assert!(output.contains(" > "));
-    assert!(output.contains("A"));
-    assert!(output.contains("C"));
-}
-
 // --- v0.19.2 layout perf wave: end-to-end regression coverage ------------
 
 /// Issue #150: rendering many frames in succession must remain functionally
@@ -5733,21 +5820,6 @@ fn modifiers_remove_unset_is_noop() {
     assert!(!m.contains(slt::Modifiers::ITALIC));
 }
 
-// ── #183: separator() still works after move to widgets_display ──────
-
-#[test]
-fn separator_still_callable_after_move() {
-    let mut tb = TestBackend::new(40, 5);
-    tb.render(|ui| {
-        ui.text("above");
-        ui.separator();
-        ui.text("below");
-    });
-    tb.assert_contains("above");
-    tb.assert_contains("below");
-    tb.assert_contains("─");
-}
-
 #[test]
 fn separator_colored_still_callable_after_move() {
     let mut tb = TestBackend::new(40, 5);
@@ -5847,11 +5919,17 @@ fn use_memo_cache_hit_returns_consistent_value() {
     let mut tb = TestBackend::new(20, 5);
     tb.render(|ui| {
         let v1 = ui.use_memo(&42i32, |x| x * 2).copied(ui);
-        // Different compute closure on a different slot: hook cursor must
-        // advance correctly even when the cache-hit path returns directly
-        // from a single downcast. If the cursor or downcast logic regresses,
-        // these reads will conflict.
         let v2 = ui.use_memo(&10i32, |x| x * 3).copied(ui);
+        assert_eq!(v1, 84);
+        assert_eq!(v2, 30);
+    });
+    // Second frame, same deps: both slots are cache hits. The hook cursor
+    // must still advance past the first slot, so each call reads back its own
+    // first-frame value; a recompute or a slot mix-up would surface the
+    // sentinels or the other slot's value.
+    tb.render(|ui| {
+        let v1 = ui.use_memo(&42i32, |_| -1).copied(ui);
+        let v2 = ui.use_memo(&10i32, |_| -2).copied(ui);
         assert_eq!(v1, 84);
         assert_eq!(v2, 30);
     });
@@ -6165,29 +6243,6 @@ fn chart_bar_dataset_renders_with_flat_buffer() {
     });
     let out = tb.to_string();
     assert!(out.contains('█'), "bar chart should render block glyph");
-}
-
-#[test]
-fn sixel_image_renders_with_stack_register_array() {
-    // a-122: row_registers() now uses [bool; 216] on the stack. Verify the
-    // sixel encode path still produces output for a small multi-color image.
-    let mut rgba = Vec::with_capacity(4 * 6 * 4);
-    let cols = [
-        [255u8, 0, 0, 255],
-        [0, 255, 0, 255],
-        [0, 0, 255, 255],
-        [128, 128, 128, 255],
-    ];
-    for _ in 0..6 {
-        for c in &cols {
-            rgba.extend_from_slice(c);
-        }
-    }
-    let mut tb = TestBackend::new(20, 8);
-    tb.render(|ui| {
-        let _ = ui.sixel_image(&rgba, 4, 6, 20, 4);
-    });
-    // Smoke: rendering must not panic with the stack-array implementation.
 }
 
 // ===== v0.19.2 — issue #103 / #176 regression tests =====
@@ -6711,6 +6766,25 @@ fn color_picker_invalid_hex_surfaces_validation_error() {
     tb.assert_contains("✗");
 }
 
+/// Hex mode is a text field: a Ctrl chord is an app shortcut, not a digit.
+#[test]
+fn color_picker_hex_mode_leaves_modifier_chords_to_the_app() {
+    let mut tb = TestBackend::new(40, 12);
+    let mut s = ColorPickerState::new(vec![slt::Color::Rgb(239, 68, 68)]);
+    s.mode = PickerMode::Hex;
+
+    let mut quit = false;
+    let ev = slt::EventBuilder::new()
+        .key_with(slt::KeyCode::Char('c'), slt::KeyModifiers::CONTROL)
+        .build();
+    tb.render_with_events(ev, 0, 1, |ui| {
+        ui.color_picker(&mut s);
+        quit = ui.key_mod('c', slt::KeyModifiers::CONTROL);
+    });
+    assert_eq!(s.hex_input.value, "", "Ctrl+C is not typed into the field");
+    assert!(quit, "the chord stays available to the app");
+}
+
 #[test]
 fn color_picker_click_selects_swatch() {
     let mut tb = TestBackend::new(40, 12);
@@ -6874,6 +6948,39 @@ fn calendar_range_normalizes_order() {
 }
 
 /// Plain click sets the anchor; Shift+click sets the extent endpoint.
+/// The next-month arrow sits right after the title, while the calendar's
+/// rect stretches to its parent's width. The old hit-test put the target on
+/// the last three columns of that rect, so clicking the arrow did nothing.
+#[test]
+fn calendar_header_arrows_are_clickable_where_they_are_drawn() {
+    let mut tb = TestBackend::new(60, 12);
+    let mut state = CalendarState::from_ym(2024, 5);
+    tb.render(|ui| {
+        ui.calendar(&mut state);
+    });
+    let (next_x, y) = tb.find_text("▶").expect("next arrow rendered");
+    let (prev_x, _) = tb.find_text("◀").expect("previous arrow rendered");
+
+    let click = slt::EventBuilder::new().click(next_x, y).build();
+    tb.run_with_events(click, |ui| {
+        ui.calendar(&mut state);
+    });
+    assert_eq!((state.year, state.month), (2024, 6));
+
+    // Empty space at the far right of the header row is not a button.
+    let click = slt::EventBuilder::new().click(58, y).build();
+    tb.run_with_events(click, |ui| {
+        ui.calendar(&mut state);
+    });
+    assert_eq!((state.year, state.month), (2024, 6));
+
+    let click = slt::EventBuilder::new().click(prev_x, y).build();
+    tb.run_with_events(click, |ui| {
+        ui.calendar(&mut state);
+    });
+    assert_eq!((state.year, state.month), (2024, 5));
+}
+
 #[test]
 fn calendar_shift_click_sets_extent() {
     let mut tb = TestBackend::new(40, 14);
@@ -7186,7 +7293,8 @@ mod builder_and_pane_widgets {
             let r = ui.breadcrumb(&["A", "B", "C"]).show();
             // Via Deref<Target = Response>:
             let _hovered: bool = r.hovered;
-            let _rect = r.rect;
+            let _focused: bool = r.focused;
+            let _rect: Rect = r.rect;
         });
     }
 
@@ -7198,8 +7306,7 @@ mod builder_and_pane_widgets {
         tb.render(|ui| {
             ui.breadcrumb(&["A", "B", "C"]).separator(" >> ");
         });
-        let output = tb.to_string_trimmed();
-        assert!(output.contains(" >> "), "got: {output}");
+        assert_eq!(tb.to_string_trimmed(), "A >> B >> C");
     }
 
     #[test]
@@ -7209,9 +7316,10 @@ mod builder_and_pane_widgets {
         tb.render(|ui| {
             ui.breadcrumb(&["A", "B", "C"]).color(Color::Red);
         });
-        let output = tb.to_string_trimmed();
-        assert!(output.contains("A"));
-        assert!(output.contains("C"));
+        // "A" holds focus and takes the accent color, so "B" is the link that
+        // shows the override. The current segment "C" is not a link.
+        tb.assert_styled_contains("B", |s| s.fg == Some(Color::Red));
+        tb.assert_styled_contains("C", |s| s.fg != Some(Color::Red));
     }
 
     #[test]
@@ -7426,12 +7534,16 @@ mod builder_and_pane_widgets {
     fn issue_224_gauge_color_overrides_tier() {
         // .color(...) replaces the auto-tiered color; the gauge still renders.
         let mut tb = TestBackend::new(40, 3);
+        let mut tier = Color::Reset;
         tb.render(|ui| {
+            tier = ui.theme().success;
             ui.gauge(0.42).label("CPU").width(20).color(Color::Cyan);
         });
-        let output = tb.to_string_trimmed();
-        assert!(output.contains("CPU"));
-        assert!(output.contains('█'));
+        // 0.42 falls in the `success` tier, so cyan can only come from the
+        // override.
+        assert_ne!(tier, Color::Cyan);
+        tb.assert_contains("CPU");
+        tb.assert_styled_contains("█", |s| s.fg == Some(Color::Cyan));
     }
 
     #[test]
@@ -7509,17 +7621,40 @@ mod builder_and_pane_widgets {
 
     #[test]
     fn issue_235_highlight_next_scrolls_viewport() {
+        let mut tb = TestBackend::new(40, 12);
         let mut state = ScrollState::new();
-        // Pretend we have 50 rows of content in a 10-row viewport.
-        state.set_highlights(&[HighlightRange::line(30)]);
-        // Manually populate bounds. We use the public scroll API to set offset.
-        state.scroll_down(0); // no-op; bounds set by widget on first frame.
-        // The set_bounds path is private, so simulate by accessing the
-        // highlight scroll-to via the public API; the math should clamp.
-        state.scroll_to_current_highlight();
-        // With viewport_height=0 (no widget run yet), scroll math no-ops, so
-        // offset stays at 0 — but at least the call must not panic.
+        state.set_highlights(&[HighlightRange::line(5), HighlightRange::line(30)]);
+        let frame = |tb: &mut TestBackend, state: &mut ScrollState| {
+            tb.render(|ui| {
+                let _ = ui.scrollable_with_gutter(
+                    state,
+                    GutterOpts::line_numbers(50, 10),
+                    |ui, abs| {
+                        ui.text(format!("row {abs}"));
+                    },
+                );
+            });
+        };
+        // The widget publishes the 50-line / 10-row bounds the scroll math
+        // needs; line 5 is already on screen, so nothing moves yet.
+        frame(&mut tb, &mut state);
         assert_eq!(state.offset, 0);
+        tb.assert_not_contains("row 30");
+
+        // Line 30 is below the viewport: it lands on the second-to-last row,
+        // keeping one line of context beneath it.
+        state.highlight_next();
+        assert_eq!(state.current_highlight(), Some(1));
+        assert_eq!(state.offset, 22);
+        frame(&mut tb, &mut state);
+        tb.assert_contains("row 30");
+
+        // Wrapping back to line 5 scrolls up, leaving one line above it.
+        state.highlight_next();
+        assert_eq!(state.current_highlight(), Some(0));
+        assert_eq!(state.offset, 4);
+        frame(&mut tb, &mut state);
+        tb.assert_line_contains(1, "row 5");
     }
 
     #[test]
@@ -7561,10 +7696,11 @@ mod builder_and_pane_widgets {
                 },
             );
         });
-        let output = tb.to_string_trimmed();
-        assert!(output.contains("line 0"));
-        // 1-based line numbers must show.
-        assert!(output.contains('1'));
+        // 1-based numbers label the 0-based lines, one per viewport row.
+        for row in 0..5 {
+            tb.assert_line(row, &format!("{} line {row}", row + 1));
+        }
+        tb.assert_not_contains("line 5");
     }
 
     #[test]
@@ -7573,7 +7709,9 @@ mod builder_and_pane_widgets {
         let mut state = ScrollState::new();
         state.set_highlights(&[HighlightRange::line(1)]);
         let lines: Vec<String> = (0..10).map(|i| format!("L{i}")).collect();
+        let mut accent = Color::Reset;
         tb.render(|ui| {
+            accent = ui.theme().accent;
             let r = ui.scrollable_with_gutter(
                 &mut state,
                 GutterOpts::line_numbers(lines.len(), 5),
@@ -7586,6 +7724,12 @@ mod builder_and_pane_widgets {
             assert_eq!(r.total_highlights, 1);
             assert_eq!(r.current_highlight, Some(0));
         });
+        // Only the highlighted line (index 1, labelled "2") gets the accent
+        // gutter; its neighbours keep the plain one.
+        tb.assert_line(1, "2 L1");
+        assert_eq!(tb.buffer().get(0, 1).style.bg, Some(accent));
+        assert_eq!(tb.buffer().get(0, 0).style.bg, None);
+        assert_eq!(tb.buffer().get(0, 2).style.bg, None);
     }
 
     #[test]

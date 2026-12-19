@@ -219,11 +219,7 @@ fn run_with_inner(config: RunConfig, mut f: impl FnMut(&mut Context)) -> io::Res
         #[cfg(not(unix))]
         let mut on_suspend = || Ok(());
 
-        let input_wait = idle_poll_wait(
-            &state,
-            &config,
-            input_poll_wait(&state, term.size(), config.tick_rate),
-        );
+        let input_wait = input_wait(&state, &config, term.size());
         if !poll_events(
             &mut events,
             &mut state,
@@ -236,10 +232,17 @@ fn run_with_inner(config: RunConfig, mut f: impl FnMut(&mut Context)) -> io::Res
             break;
         }
 
-        sleep_for_fps_cap(
-            config.max_fps,
-            idle_fps_elapsed(&state, &config, frame_start),
-        );
+        if !wait_for_fps_cap(
+            &mut events,
+            &mut state,
+            &config,
+            frame_start,
+            &mut || term.handle_resize(),
+            InputPolicy::fullscreen(&config),
+            &mut on_suspend,
+        )? {
+            break;
+        }
     }
 
     Ok(())
@@ -416,11 +419,7 @@ fn run_inline_with_inner(
         #[cfg(not(unix))]
         let mut on_suspend = || Ok(());
 
-        let input_wait = idle_poll_wait(
-            &state,
-            &config,
-            input_poll_wait(&state, term.size(), config.tick_rate),
-        );
+        let input_wait = input_wait(&state, &config, term.size());
         if !poll_events(
             &mut events,
             &mut state,
@@ -433,10 +432,17 @@ fn run_inline_with_inner(
             break;
         }
 
-        sleep_for_fps_cap(
-            config.max_fps,
-            idle_fps_elapsed(&state, &config, frame_start),
-        );
+        if !wait_for_fps_cap(
+            &mut events,
+            &mut state,
+            &config,
+            frame_start,
+            &mut || term.handle_resize(),
+            InputPolicy::inline(&config),
+            &mut on_suspend,
+        )? {
+            break;
+        }
     }
 
     Ok(())
@@ -560,11 +566,7 @@ fn run_static_with_inner(
         #[cfg(not(unix))]
         let mut on_suspend = || Ok(());
 
-        let input_wait = idle_poll_wait(
-            &state,
-            &config,
-            input_poll_wait(&state, term.size(), config.tick_rate),
-        );
+        let input_wait = input_wait(&state, &config, term.size());
         if !poll_events(
             &mut events,
             &mut state,
@@ -577,10 +579,17 @@ fn run_static_with_inner(
             break;
         }
 
-        sleep_for_fps_cap(
-            config.max_fps,
-            idle_fps_elapsed(&state, &config, frame_start),
-        );
+        if !wait_for_fps_cap(
+            &mut events,
+            &mut state,
+            &config,
+            frame_start,
+            &mut || term.handle_resize(),
+            InputPolicy::inline(&config),
+            &mut on_suspend,
+        )? {
+            break;
+        }
     }
 
     Ok(())
@@ -664,13 +673,30 @@ pub(super) fn resize_invocations_for_batch(events: &[Event]) -> usize {
     usize::from(events.iter().any(|e| matches!(e, Event::Resize(_, _))))
 }
 
+/// Shortest input wait while the terminal has no area.
 #[cfg(feature = "crossterm")]
-fn input_poll_wait(state: &FrameState, size: (u32, u32), idle: Duration) -> Duration {
-    if size.0 > 0 && size.1 > 0 && !state.pending_input.is_empty() {
-        Duration::ZERO
-    } else {
-        idle
+const ZERO_AREA_INPUT_WAIT: Duration = Duration::from_millis(4);
+
+/// Events one loop iteration reads before the next frame runs.
+#[cfg(feature = "crossterm")]
+const INPUT_BATCH_LIMIT: usize = 256;
+
+/// How long a native loop waits for input after a frame.
+#[cfg(feature = "crossterm")]
+pub(super) fn input_wait(state: &FrameState, config: &RunConfig, size: (u32, u32)) -> Duration {
+    if size.0 == 0 || size.1 == 0 {
+        // No frame can run until a resize arrives, and a resize ends the wait
+        // at once. Queued input, a due frame deadline or a zero tick rate must
+        // not shorten it: each would be due again on every iteration and turn
+        // the loop into a busy poll.
+        return config.tick_rate.max(ZERO_AREA_INPUT_WAIT);
     }
+    let tick_wait = if state.pending_input.is_empty() {
+        config.tick_rate
+    } else {
+        Duration::ZERO
+    };
+    idle_poll_wait(state, config, tick_wait)
 }
 
 /// Poll for terminal events, handling resize, Ctrl-C, F12 debug toggle,
@@ -704,7 +730,10 @@ impl InputPolicy {
     pub(super) fn fullscreen(config: &RunConfig) -> Self {
         Self {
             handle_ctrl_c: config.handle_ctrl_c,
-            handle_suspend: config.handle_suspend,
+            // Suspend is a Unix job-control feature. Elsewhere Ctrl+Z is an
+            // ordinary key (textarea undo) and must reach the widgets rather
+            // than being consumed by a suspend that does nothing.
+            handle_suspend: cfg!(unix) && config.handle_suspend,
             mouse_mode: config.effective_mouse_mode(),
         }
     }
@@ -764,7 +793,10 @@ pub(super) fn poll_events(
 
         // Unmapped native events (for example media keys) also consume the
         // budget, otherwise a filtered-event flood can starve UI frames.
-        while raw_events < 256 && events.len() < 256 && event::poll(Duration::ZERO)? {
+        while raw_events < INPUT_BATCH_LIMIT
+            && events.len() < INPUT_BATCH_LIMIT
+            && event::poll(Duration::ZERO)?
+        {
             let raw = event::read()?;
             raw_events += 1;
             if let Some(ev) = event::from_crossterm(raw) {
@@ -830,10 +862,99 @@ pub(super) fn is_ctrl_z(ev: &Event) -> bool {
     )
 }
 
+/// Shortest wait handed to the input poller while the frame-rate cap runs.
+/// Event sources take a timeout in whole milliseconds (epoll rounds up), so
+/// anything shorter is slept instead.
 #[cfg(feature = "crossterm")]
-fn sleep_for_fps_cap(max_fps: Option<u32>, loop_elapsed: Duration) {
-    if let Some(remaining) = fps_sleep_duration(max_fps, loop_elapsed) {
-        std::thread::sleep(remaining);
+const FPS_CAP_POLL_GRANULARITY: Duration = Duration::from_millis(1);
+
+/// Whether the input poller times a wait as precisely as `thread::sleep`.
+///
+/// The Windows console wait ends on the system timer tick (15.6 ms by
+/// default), which would stretch a 16.7 ms frame period to two ticks. There
+/// the loop reads what is already waiting and sleeps in short, exactly timed
+/// slices instead.
+#[cfg(feature = "crossterm")]
+const PRECISE_INPUT_WAIT: bool = !cfg!(windows);
+
+/// Next step while a loop waits for the frame-rate cap.
+#[cfg(feature = "crossterm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FpsCapStep {
+    /// The frame period has elapsed.
+    Done,
+    /// Wait for input for at most this long, then look again.
+    Poll(Duration),
+    /// Read the input that is already waiting, sleep this long, then look
+    /// again.
+    Drain(Duration),
+    /// Sleep out the rest of the frame period without reading input.
+    Sleep(Duration),
+}
+
+/// Decide how to spend what is left of the frame period (`remaining`, from
+/// [`fps_sleep_duration`]).
+///
+/// The time is spent reading input. With a precise poller that is one wait,
+/// in whole milliseconds so its rounding cannot stretch the period; otherwise
+/// it is a non-blocking read followed by a one-millisecond sleep. The
+/// sub-millisecond rest is always slept. A full batch is not grown further:
+/// the rest of the period is slept and the unread input waits for the next
+/// iteration.
+#[cfg(feature = "crossterm")]
+pub(super) fn fps_cap_step(
+    remaining: Option<Duration>,
+    batch_full: bool,
+    precise_wait: bool,
+) -> FpsCapStep {
+    match remaining {
+        None => FpsCapStep::Done,
+        Some(remaining) if batch_full || remaining < FPS_CAP_POLL_GRANULARITY => {
+            FpsCapStep::Sleep(remaining)
+        }
+        Some(remaining) if precise_wait => FpsCapStep::Poll(Duration::new(
+            remaining.as_secs(),
+            remaining.subsec_millis() * 1_000_000,
+        )),
+        Some(_) => FpsCapStep::Drain(FPS_CAP_POLL_GRANULARITY),
+    }
+}
+
+/// Wait until the frame-rate cap allows the next frame, reading input
+/// meanwhile. Returns `Ok(false)` when the loop should exit.
+///
+/// Sleeping here instead left everything that arrived during the wait unread
+/// until after the next frame: the second and later events of a frame period
+/// (a drag, a wheel burst, fast typing) reached the screen one frame late.
+#[cfg(feature = "crossterm")]
+fn wait_for_fps_cap(
+    events: &mut Vec<Event>,
+    state: &mut FrameState,
+    config: &RunConfig,
+    frame_start: Instant,
+    on_resize: &mut impl FnMut() -> io::Result<()>,
+    policy: InputPolicy,
+    on_suspend: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<bool> {
+    loop {
+        let remaining =
+            fps_sleep_duration(config.max_fps, idle_fps_elapsed(state, config, frame_start));
+        let batch_full = events.len() >= INPUT_BATCH_LIMIT;
+        let (wait, pause) = match fps_cap_step(remaining, batch_full, PRECISE_INPUT_WAIT) {
+            FpsCapStep::Done => return Ok(true),
+            FpsCapStep::Sleep(rest) => {
+                std::thread::sleep(rest);
+                return Ok(true);
+            }
+            FpsCapStep::Poll(wait) => (wait, Duration::ZERO),
+            FpsCapStep::Drain(pause) => (Duration::ZERO, pause),
+        };
+        if !poll_events(events, state, true, wait, on_resize, policy, on_suspend)? {
+            return Ok(false);
+        }
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
     }
 }
 

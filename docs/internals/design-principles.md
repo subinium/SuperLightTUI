@@ -273,8 +273,9 @@ pub fn badge(&mut self, label: &str) -> Badge<'_>           // option-builder wi
 - Text elements (`text`, `link`, `styled`, `timer_display`) return the
   scoped `Text<'_>` builder (v0.26): its style, size and margin options
   (`.bold().fg(Color::Cyan).w(10)`) edit that one element, and nothing but
-  text options can follow. `.show()` returns its `Response`. `line` and
-  `line_wrap` still return `&mut Self`.
+  text options can follow. `.show()` returns its `Response`. `line` is a
+  container and returns a `Response` like `row` and `col`; `line_wrap` still
+  returns `&mut Self`.
 - Plain display widgets (`alert`, `markdown`, `big_text`, `empty_state`, …)
   return a `Response` (not `#[must_use]`, so no `let _ =` is needed) so hover,
   right-click, and `on_hover` tooltips work. Display widgets with options

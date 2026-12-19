@@ -81,7 +81,7 @@ position reports on fullscreen direct terminals.
 | `TERM` | `dumb` disables queries, color, and title / progress / status / cursor-shape sequences; `256color` selects 256 colors; identity (`xterm-kitty`, `xterm-ghostty`, `wezterm` select 24-bit color) |
 | `TERM_PROGRAM` / `TERM_PROGRAM_VERSION` | Identity: `iTerm.app`, `WezTerm`, `ghostty`, `vscode` select 24-bit color; `ghostty` and `iTerm.app` 3.6+ receive OSC 9;4 progress |
 | `WT_SESSION` / `ConEmuANSI=ON` | Windows Terminal / ConEmu: OSC 9;4 progress (Windows Terminal also 24-bit color) |
-| `SLT_DISABLE_TERMINAL_QUERIES` / `SLT_FORCE_TERMINAL_QUERIES` | Disable all terminal queries / opt in on an otherwise skipped host |
+| `SLT_DISABLE_TERMINAL_QUERIES` / `SLT_FORCE_TERMINAL_QUERIES` | Disable every capability query / opt in on an otherwise skipped host. Inline and static modes still ask for the cursor position once at startup, because that is how they find the row to draw on |
 | `SLT_DISABLE_SYNC_OUTPUT` / `SLT_FORCE_SYNC_OUTPUT` | Synchronized output |
 | `SLT_DISABLE_KITTY` / `SLT_FORCE_KITTY` | Kitty graphics |
 | `SLT_DISABLE_SIXEL` / `SLT_FORCE_SIXEL` | Sixel graphics |

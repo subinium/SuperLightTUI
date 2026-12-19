@@ -9,7 +9,11 @@ use super::*;
 ///
 /// Add messages with [`ToastState::info`], [`ToastState::success`],
 /// [`ToastState::warning`], or [`ToastState::error`], then pass the state to
-/// `Context::toast` each frame. Expired messages are removed automatically.
+/// `Context::toast` each frame. Expired messages are removed automatically,
+/// both when the toasts are rendered and whenever a new one is pushed, and
+/// the queue never holds more than [`ToastState::MAX_MESSAGES`] entries, so
+/// pushing toasts while their screen is not being rendered cannot accumulate
+/// them.
 #[derive(Debug, Clone)]
 pub struct ToastState {
     /// Active toast messages, ordered oldest-first.
@@ -42,6 +46,7 @@ impl Default for ToastMessage {
 
 /// Severity level for a [`ToastMessage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToastLevel {
     /// Informational message (primary color).
     Info,
@@ -68,6 +73,25 @@ pub enum AlertLevel {
 }
 
 impl ToastState {
+    /// Most messages the queue holds after a push; pushing past it drops the
+    /// oldest ones.
+    ///
+    /// Far more than fit on a screen, so the limit is only ever reached by
+    /// toasts that are pushed without being rendered.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut toasts = slt::ToastState::new();
+    /// for i in 0..1_000 {
+    ///     // Never expires on its own.
+    ///     toasts.push(format!("event {i}"), slt::ToastLevel::Info, 0, u64::MAX);
+    /// }
+    /// assert_eq!(toasts.messages.len(), slt::ToastState::MAX_MESSAGES);
+    /// assert_eq!(toasts.messages.last().unwrap().text, "event 999");
+    /// ```
+    pub const MAX_MESSAGES: usize = 64;
+
     /// Create an empty toast state with no messages.
     pub fn new() -> Self {
         Self {
@@ -96,6 +120,12 @@ impl ToastState {
     }
 
     /// Push a toast with a custom level and duration.
+    ///
+    /// `tick` is the current frame tick ([`Context::tick`](crate::Context::tick)).
+    /// Messages that have already expired at `tick` are removed first, and
+    /// the oldest messages are dropped once the queue would exceed
+    /// [`Self::MAX_MESSAGES`]: the queue stays bounded even when nothing
+    /// renders it.
     pub fn push(
         &mut self,
         text: impl Into<String>,
@@ -103,17 +133,25 @@ impl ToastState {
         tick: u64,
         duration_ticks: u64,
     ) {
+        // Rendering is the only other place that prunes, and a screen that
+        // is not shown does not render.
+        self.cleanup(tick);
         self.messages.push(ToastMessage {
             text: text.into(),
             level,
             created_tick: tick,
             duration_ticks,
         });
+        if self.messages.len() > Self::MAX_MESSAGES {
+            let excess = self.messages.len() - Self::MAX_MESSAGES;
+            self.messages.drain(..excess);
+        }
     }
 
     /// Remove all messages whose display duration has elapsed.
     ///
-    /// Called automatically by `Context::toast` before rendering.
+    /// Called automatically by `Context::toast` before rendering and by
+    /// [`push`](Self::push) before adding a message.
     pub fn cleanup(&mut self, current_tick: u64) {
         self.messages.retain(|message| {
             current_tick < message.created_tick.saturating_add(message.duration_ticks)
@@ -144,6 +182,7 @@ impl Default for ToastState {
 ///
 /// Available since `0.21.1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SpinnerPreset {
     /// Braille dots: `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`.
     Dots,

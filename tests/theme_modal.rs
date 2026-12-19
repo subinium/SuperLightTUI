@@ -101,6 +101,9 @@ fn theme_override_updates_dark_mode_flag() {
 }
 
 // ── #225 ModalOpts::tab_trap ─────────────────────────────────────
+//
+// Stale focus with `tab_trap(false)` and with plain `modal()` is covered by
+// `legacy_trap_off_leaves_stale_focus_untouched` in `tests/modal_opts.rs`.
 
 #[test]
 fn modal_options_default_is_trap_on() {
@@ -144,58 +147,6 @@ fn modal_with_tab_trap_clamps_focus_into_modal_range() {
         after < 2,
         "tab_trap must clamp focus_index into [0, 2); got {after}"
     );
-}
-
-#[test]
-fn modal_with_tab_trap_off_allows_focus_outside() {
-    // With tab_trap: false, the existing pre-v0.20 behavior must be
-    // preserved — focus can sit outside the modal range without being
-    // pulled in.
-    let mut tb = TestBackend::new(60, 12);
-
-    // Prime prev_modal_* state.
-    tb.render(|ui| {
-        ui.modal_with(ModalOpts::new().tab_trap(false), |ui| {
-            ui.button("OK");
-        });
-    });
-
-    let final_idx = std::cell::Cell::new(usize::MAX);
-    tb.render_with_events(Vec::new(), 99, 1, |ui| {
-        ui.modal_with(ModalOpts::new().tab_trap(false), |ui| {
-            ui.button("OK");
-        });
-        final_idx.set(ui.focus_index());
-    });
-
-    assert_eq!(
-        final_idx.get(),
-        99,
-        "tab_trap=false must leave focus_index untouched"
-    );
-}
-
-#[test]
-fn modal_method_traps_focus_by_default() {
-    // Since v0.26 (#462) plain `ui.modal()` is `modal_with(ModalOpts::default())`
-    // and traps focus; the stale index is clamped into the modal range. The
-    // pre-0.26 behavior is `ModalOpts::new().tab_trap(false)` (tests/modal_opts.rs).
-    let mut tb = TestBackend::new(60, 8);
-    tb.render(|ui| {
-        ui.modal(|ui| {
-            ui.button("OK");
-        });
-    });
-
-    let final_idx = std::cell::Cell::new(usize::MAX);
-    tb.render_with_events(Vec::new(), 99, 1, |ui| {
-        ui.modal(|ui| {
-            ui.button("OK");
-        });
-        final_idx.set(ui.focus_index());
-    });
-
-    assert_eq!(final_idx.get(), 0, "modal() clamps focus into its range");
 }
 
 #[test]

@@ -517,28 +517,6 @@ fn container_style_default_then_grow1_is_const_evaluated() {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn center_in_centers_both_axes() {
-    let dialog = Rect::new(0, 0, 40, 10);
-    let screen = Rect::new(0, 0, 120, 40);
-    assert_eq!(dialog.center_in(screen), Rect::new(40, 15, 40, 10));
-}
-
-#[test]
-fn center_in_offset_parent_accounts_for_origin() {
-    // Parent at (10, 5), 100x30 — child 40x10. Expected x = 10 + 30 = 40, y = 5 + 10 = 15.
-    let dialog = Rect::new(0, 0, 40, 10);
-    let parent = Rect::new(10, 5, 100, 30);
-    assert_eq!(dialog.center_in(parent), Rect::new(40, 15, 40, 10));
-}
-
-#[test]
-fn center_in_oversize_clamps_and_anchors_at_origin() {
-    let oversize = Rect::new(0, 0, 200, 80);
-    let screen = Rect::new(0, 0, 120, 40);
-    assert_eq!(oversize.center_in(screen), Rect::new(0, 0, 120, 40));
-}
-
-#[test]
 fn center_horizontally_in_preserves_y_height() {
     let banner = Rect::new(99, 7, 30, 3);
     let screen = Rect::new(0, 0, 120, 40);

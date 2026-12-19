@@ -1,0 +1,35 @@
+# Dependency update pull requests, grouped so each ecosystem opens at most one
+# PR per month. Every PR runs the full CI gate; nothing merges automatically.
+version: 2
+updates:
+  # Workflow actions: version tags and pinned releases in .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Root workspace (superlighttui + slt-wasm). The standalone crates under
+  # bench/ and tests/fixtures/ keep their own lockfiles and are bumped by hand.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # Held back by the MSRV (1.88) or by crossterm 0.29; see the comments
+      # next to each dependency in Cargo.toml.
+      - dependency-name: tree-sitter-highlight
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: notify
+        update-types: ["version-update:semver-major"]
+      - dependency-name: signal-hook
+        update-types: ["version-update:semver-minor"]

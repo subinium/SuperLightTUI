@@ -419,3 +419,35 @@ fn app_driven_screen_change_is_prompted_without_skipping() {
         script.out
     );
 }
+
+/// A frame whose only prompts are selects with no options used to spin
+/// forever: the prompt returned without reading a line and focus moved back
+/// to the same widget. It now waits for input, so a finite script ends.
+#[test]
+fn empty_selects_wait_for_input_instead_of_spinning() {
+    let mut first = SelectState::new(Vec::<String>::new());
+    let mut second = SelectState::new(Vec::<String>::new());
+    let script = run(&[], |ui| {
+        let _ = ui.a11y_label("First").select(&mut first);
+        let _ = ui.a11y_label("Second").select(&mut second);
+    });
+    let notices = count(&script.out, "No options available.");
+    assert!((1..=2).contains(&notices), "{}", script.out);
+    assert_eq!(
+        count(&script.out, "No prompt is active."),
+        1,
+        "{}",
+        script.out
+    );
+
+    // With an answerable widget in the frame the empty one is passed over.
+    let mut empty = SelectState::new(Vec::<String>::new());
+    let mut name = TextInputState::new();
+    let script = run(&["Ada"], |ui| {
+        let _ = ui.a11y_label("Empty").select(&mut empty);
+        if ui.a11y_label("Name").text_input(&mut name).submitted {
+            ui.quit();
+        }
+    });
+    assert_eq!(name.value, "Ada", "{}", script.out);
+}

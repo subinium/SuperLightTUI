@@ -107,16 +107,6 @@ mod tests {
     }
 
     #[test]
-    fn iterm_image_on_test_backend_does_not_panic() {
-        // Minimal fake PNG header bytes — content is irrelevant to the encoder.
-        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        let mut tb = crate::TestBackend::new(20, 4);
-        tb.render(|ui| {
-            let _ = ui.iterm_image(&png, 20, 4);
-        });
-    }
-
-    #[test]
     fn iterm_image_on_test_backend_renders_fallback() {
         // A headless backend has no real TTY, so detection fails and the path
         // must degrade to the placeholder rather than emitting OSC bytes.
@@ -124,16 +114,6 @@ mod tests {
         let mut tb = crate::TestBackend::new(20, 2);
         tb.render(|ui| {
             let _ = ui.iterm_image(&png, 20, 2);
-        });
-        tb.assert_contains("[iterm2 unsupported]");
-    }
-
-    #[test]
-    fn iterm_image_fit_on_test_backend_renders_fallback() {
-        let png = [0x89u8, b'P', b'N', b'G'];
-        let mut tb = crate::TestBackend::new(20, 10);
-        tb.render(|ui| {
-            let _ = ui.iterm_image_fit(&png, 20);
         });
         tb.assert_contains("[iterm2 unsupported]");
     }

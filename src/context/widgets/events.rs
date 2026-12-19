@@ -715,6 +715,8 @@ impl Context {
     ///         DebugLayer::All => ui.text("layer: all"),
     ///         DebugLayer::TopMost => ui.text("layer: topmost"),
     ///         DebugLayer::BaseOnly => ui.text("layer: base"),
+    ///         // `DebugLayer` may gain layers in a later release.
+    ///         _ => ui.text("layer: other"),
     ///     };
     /// }).unwrap();
     /// ```
@@ -748,7 +750,7 @@ impl Context {
     ///     let next = match ui.debug_layer() {
     ///         DebugLayer::All => DebugLayer::BaseOnly,
     ///         DebugLayer::BaseOnly => DebugLayer::TopMost,
-    ///         DebugLayer::TopMost => DebugLayer::All,
+    ///         _ => DebugLayer::All,
     ///     };
     ///     ui.set_debug_layer(next);
     /// }).unwrap();

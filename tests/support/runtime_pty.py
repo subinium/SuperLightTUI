@@ -51,6 +51,7 @@ focus_directory = (
     else None
 )
 focus_stage = 0
+ctrl_c_tick = None
 shutdown_writes = 0
 shutdown_input_closed = False
 if focus_directory:
@@ -100,6 +101,7 @@ try:
                     and case == "pending_ctrl_c"
                 ):
                     os.write(master, b"\x03")
+                    ctrl_c_tick = status["tick"]
                     focus_stage = 2
             elif (
                 focus_stage == 0
@@ -124,15 +126,22 @@ try:
                 assert status["first"] == "FIELD_00", status
                 os.write(master, b"\x1b")
                 focus_stage = 3
-        elif not acted and time.monotonic() - started >= 0.15:
-            if zero:
-                fcntl.ioctl(
-                    master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0)
-                )
-                os.kill(child.pid, signal.SIGWINCH)
-            elif case.startswith("inline"):
-                row = 11 if case == "inline_inside" else 1
-                os.write(master, f"\x1b[<0;3;{row}M\x1b[<0;3;{row}m".encode())
+        elif not acted and zero and time.monotonic() - started >= 0.15:
+            # A zero-size session draws nothing to wait for, so this stays a
+            # delay; the child cancels only after the resized frame ran.
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+            os.kill(child.pid, signal.SIGWINCH)
+            acted = True
+        elif not acted and case.startswith("inline") and b"ACT" in raw:
+            # The button is on screen, so the next frame can hit-test the
+            # click. `q` ends the run in the frame that handled it.
+            row = 11 if case == "inline_inside" else 1
+            os.write(master, f"\x1b[<0;3;{row}M\x1b[<0;3;{row}mq".encode())
+            acted = True
+        elif not acted and case == "ctrl_c_opt_out" and b"READY" in raw:
+            # The first frame is on screen, so the terminal is in raw mode and
+            # the byte arrives as input instead of raising SIGINT.
+            os.write(master, b"\x03")
             acted = True
         if not select.select([master], [], [], 0.01)[0]:
             if child.poll() is not None:
@@ -163,10 +172,17 @@ try:
         assert focus_stage > 0 and b"pending=true" in data, data
         assert data.count(b"\x1b[?1049h") == data.count(b"\x1b[?1049l") == 1, data
         elapsed = time.monotonic() - started
+        frames = int(re.search(rb"SLT_RESULT pending=true frames=(\d+)", data).group(1))
+        # The child's own 5 s deadline ended the run: it never stopped by itself.
+        watchdog = b"watchdog=true" in data
         if case == "pending_ctrl_c":
+            # Frames are one second apart (`max_fps(1)`), so the bound is
+            # counted in frames: Ctrl+C was written after the frame with tick
+            # `ctrl_c_tick` and may wait for at most the one after it.
+            assert focus_stage == 2 and not watchdog, data
             assert (
-                focus_stage == 2 and elapsed < 3.5
-            ), f"Ctrl+C starved behind queued input: {elapsed:.2f}s"
+                frames <= ctrl_c_tick + 2
+            ), f"Ctrl+C starved behind queued input: sent at tick {ctrl_c_tick}, ran {frames} frames"
         elif case == "pending_cpu":
             usage = resource.getrusage(resource.RUSAGE_CHILDREN)
             cpu = usage.ru_utime + usage.ru_stime
@@ -175,8 +191,8 @@ try:
             ), f"FPS wait spun instead of blocking: CPU={cpu:.2f}s, wall={elapsed:.2f}s"
         elif case == "pending_disconnect":
             assert (
-                shutdown_writes > 0 and elapsed < 3.5
-            ), "new typing prolonged channel-close draining"
+                shutdown_writes > 0 and not watchdog
+            ), f"new typing prolonged channel-close draining: {frames} frames"
     elif case.startswith("focus_scroll"):
         assert focus_stage == 3 and b"focus_scroll=true" in data, data
         assert data.count(b"\x1b[?1049h") == data.count(b"\x1b[?1049l") == 1, data
@@ -209,6 +225,9 @@ try:
     elif case.startswith("inline"):
         expected = b"clicks=1" if case == "inline_inside" else b"clicks=0"
         assert expected in data, data
+    elif case == "ctrl_c_opt_out":
+        assert acted and b"ctrl_c_delivered=true" in data, data
+        assert data.count(b"\x1b[?1049h") == data.count(b"\x1b[?1049l") == 1, data
     elif zero:
         assert b"delivered=1" in data, data
     elif case == "idle":

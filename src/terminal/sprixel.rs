@@ -12,36 +12,150 @@ pub(crate) struct GraphicsEmissionSupport {
     pub(super) force_iterm: bool,
 }
 
+/// What the process environment says about graphics protocols, independent
+/// of anything the terminal reported: host identity (`TERM`, `TERM_PROGRAM`,
+/// multiplexers, remote sessions) and the `SLT_FORCE_*` / `SLT_DISABLE_*`
+/// overrides, folded into one bit per answer.
+///
+/// Reading it costs about thirty environment lookups and several `String`s.
+/// Every image widget call needs the answer, so it is read when a terminal
+/// session starts and remembered for the rest of the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnvGraphicsPolicy(u16);
+
+impl EnvGraphicsPolicy {
+    const KITTY_HOST: u16 = 1 << 0;
+    const SIXEL_HOST: u16 = 1 << 1;
+    const ITERM_HOST: u16 = 1 << 2;
+    const DISABLE_KITTY: u16 = 1 << 3;
+    const DISABLE_SIXEL: u16 = 1 << 4;
+    const DISABLE_ITERM: u16 = 1 << 5;
+    const FORCE_KITTY: u16 = 1 << 6;
+    const FORCE_SIXEL: u16 = 1 << 7;
+    const FORCE_ITERM: u16 = 1 << 8;
+    /// Set on every stored policy, so a stored value is never zero.
+    const KNOWN: u16 = 1 << 15;
+
+    fn has(self, flag: u16) -> bool {
+        self.0 & flag != 0
+    }
+
+    /// Read the environment now.
+    fn read() -> Self {
+        #[cfg(test)]
+        ENV_POLICY_READS.with(|reads| reads.set(reads.get() + 1));
+        let answers = [
+            (Self::KITTY_HOST, term_is_kitty_graphics_host()),
+            (Self::SIXEL_HOST, term_is_sixel_host()),
+            (Self::ITERM_HOST, term_is_iterm_host()),
+            (Self::DISABLE_KITTY, force_env_enabled("SLT_DISABLE_KITTY")),
+            (Self::DISABLE_SIXEL, force_env_enabled("SLT_DISABLE_SIXEL")),
+            (Self::DISABLE_ITERM, force_env_enabled("SLT_DISABLE_ITERM")),
+            (Self::FORCE_KITTY, force_env_enabled("SLT_FORCE_KITTY")),
+            (Self::FORCE_SIXEL, force_env_enabled("SLT_FORCE_SIXEL")),
+            (Self::FORCE_ITERM, force_env_enabled("SLT_FORCE_ITERM")),
+        ];
+        Self(
+            answers
+                .iter()
+                .filter(|(_, set)| *set)
+                .fold(Self::KNOWN, |bits, (flag, _)| bits | flag),
+        )
+    }
+
+    /// Read the environment and remember the answer for [`Self::cached`].
+    fn refresh() -> Self {
+        let policy = Self::read();
+        ENV_POLICY.store(policy.0, std::sync::atomic::Ordering::Relaxed);
+        policy
+    }
+
+    /// The remembered policy; reads the environment only if nothing has
+    /// stored one yet.
+    fn cached() -> Self {
+        let bits = ENV_POLICY.load(std::sync::atomic::Ordering::Relaxed);
+        if bits & Self::KNOWN != 0 {
+            Self(bits)
+        } else {
+            Self::refresh()
+        }
+    }
+
+    /// Policy for a widget call inside a frame.
+    ///
+    /// The crate's own unit tests rewrite the environment between two calls
+    /// without starting a terminal session in between, so there the
+    /// environment is read every time.
+    fn for_frame() -> Self {
+        if cfg!(test) {
+            Self::read()
+        } else {
+            Self::cached()
+        }
+    }
+}
+
+static ENV_POLICY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Environment reads made by this thread.
+    static ENV_POLICY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl GraphicsEmissionSupport {
+    /// Emission policy for a widget call: the negotiated capabilities plus
+    /// the environment policy remembered since the session started.
     pub(crate) fn for_context(capabilities: Capabilities, real_terminal: bool) -> Self {
         Self {
             real_terminal,
-            ..Self::detect(capabilities)
+            ..Self::with_env(capabilities, EnvGraphicsPolicy::for_frame())
         }
     }
 
+    /// Emission policy for a terminal session that is starting.
+    ///
+    /// Reads the environment afresh, which also updates what
+    /// [`Self::for_context`] answers from then on: an override exported
+    /// before a session starts always takes effect, and one changed in the
+    /// middle of a session applies to neither the widgets nor the flush.
     pub(super) fn detect(capabilities: Capabilities) -> Self {
-        let disable_kitty = force_env_enabled("SLT_DISABLE_KITTY");
-        let disable_sixel = force_env_enabled("SLT_DISABLE_SIXEL");
-        let disable_iterm = force_env_enabled("SLT_DISABLE_ITERM");
+        Self::with_env(capabilities, EnvGraphicsPolicy::refresh())
+    }
+
+    fn with_env(capabilities: Capabilities, env: EnvGraphicsPolicy) -> Self {
+        let disable_kitty = env.has(EnvGraphicsPolicy::DISABLE_KITTY);
+        let disable_sixel = env.has(EnvGraphicsPolicy::DISABLE_SIXEL);
+        let disable_iterm = env.has(EnvGraphicsPolicy::DISABLE_ITERM);
         Self {
             real_terminal: true,
             capabilities: Capabilities {
-                kitty_graphics: (capabilities.kitty_graphics || term_is_kitty_graphics_host())
+                kitty_graphics: (capabilities.kitty_graphics
+                    || env.has(EnvGraphicsPolicy::KITTY_HOST))
                     && !disable_kitty,
-                sixel: (capabilities.sixel || term_is_sixel_host()) && !disable_sixel,
-                iterm2: (capabilities.iterm2 || term_is_iterm_host()) && !disable_iterm,
+                sixel: (capabilities.sixel || env.has(EnvGraphicsPolicy::SIXEL_HOST))
+                    && !disable_sixel,
+                iterm2: (capabilities.iterm2 || env.has(EnvGraphicsPolicy::ITERM_HOST))
+                    && !disable_iterm,
                 ..capabilities
             },
-            force_kitty: force_env_enabled("SLT_FORCE_KITTY") && !disable_kitty,
-            force_sixel: force_env_enabled("SLT_FORCE_SIXEL") && !disable_sixel,
-            force_iterm: force_env_enabled("SLT_FORCE_ITERM") && !disable_iterm,
+            force_kitty: env.has(EnvGraphicsPolicy::FORCE_KITTY) && !disable_kitty,
+            force_sixel: env.has(EnvGraphicsPolicy::FORCE_SIXEL) && !disable_sixel,
+            force_iterm: env.has(EnvGraphicsPolicy::FORCE_ITERM) && !disable_iterm,
         }
     }
 
+    /// Emission policy for an in-process sink (`Terminal::with_sink`, the
+    /// `PtyBackend` harness).
+    ///
+    /// A sink owns no terminal, so it must not probe one: the DA / Kitty /
+    /// XTGETTCAP / DECRQM round-trip writes queries to the real stdout and
+    /// waits on the real stdin of whatever terminal launched the tests, once
+    /// per captured frame. The environment policy (`TERM`, `TERM_PROGRAM`,
+    /// multiplexers, `SLT_FORCE_*` / `SLT_DISABLE_*`) still applies.
     #[cfg(any(test, feature = "pty-test"))]
     pub(super) fn capture() -> Self {
-        Self::detect(probe_capabilities())
+        Self::detect(Capabilities::default())
     }
 
     pub(crate) fn should_emit_kitty(self) -> bool {
@@ -384,4 +498,87 @@ pub(crate) fn enable_graphics_passes() {
 #[inline]
 pub(super) fn graphics_passes() -> Option<&'static GraphicsPasses> {
     GRAPHICS_PASSES.get()
+}
+
+#[cfg(test)]
+mod env_policy_tests {
+    use super::*;
+
+    fn reads() -> usize {
+        ENV_POLICY_READS.with(std::cell::Cell::get)
+    }
+
+    /// Image widgets run many times per frame, so the environment answer is
+    /// remembered and only a starting session reads it again.
+    #[test]
+    fn environment_policy_is_read_once_and_again_only_when_a_session_starts() {
+        // Whether this first call reads depends on which test ran before.
+        let _ = EnvGraphicsPolicy::cached();
+        let before = reads();
+        for _ in 0..1_000 {
+            let _ = EnvGraphicsPolicy::cached();
+        }
+        assert_eq!(reads(), before, "a remembered policy is not read again");
+
+        let _ = GraphicsEmissionSupport::detect(Capabilities::default());
+        assert_eq!(reads(), before + 1, "a starting session reads it afresh");
+        let _ = EnvGraphicsPolicy::cached();
+        assert_eq!(reads(), before + 1);
+    }
+
+    #[test]
+    fn stored_policy_round_trips_every_answer() {
+        for bits in 0..(1u16 << 9) {
+            let policy = EnvGraphicsPolicy(bits | EnvGraphicsPolicy::KNOWN);
+            let support = GraphicsEmissionSupport::with_env(Capabilities::default(), policy);
+            let disabled = policy.has(EnvGraphicsPolicy::DISABLE_KITTY);
+            assert_eq!(
+                support.capabilities.kitty_graphics,
+                policy.has(EnvGraphicsPolicy::KITTY_HOST) && !disabled
+            );
+            assert_eq!(
+                support.force_kitty,
+                policy.has(EnvGraphicsPolicy::FORCE_KITTY) && !disabled
+            );
+            let disabled = policy.has(EnvGraphicsPolicy::DISABLE_SIXEL);
+            assert_eq!(
+                support.capabilities.sixel,
+                policy.has(EnvGraphicsPolicy::SIXEL_HOST) && !disabled
+            );
+            assert_eq!(
+                support.force_sixel,
+                policy.has(EnvGraphicsPolicy::FORCE_SIXEL) && !disabled
+            );
+            let disabled = policy.has(EnvGraphicsPolicy::DISABLE_ITERM);
+            assert_eq!(
+                support.capabilities.iterm2,
+                policy.has(EnvGraphicsPolicy::ITERM_HOST) && !disabled
+            );
+            assert_eq!(
+                support.force_iterm,
+                policy.has(EnvGraphicsPolicy::FORCE_ITERM) && !disabled
+            );
+        }
+    }
+
+    /// A terminal that reported a protocol keeps it whatever the host
+    /// identity says, and a disable override still wins.
+    #[test]
+    fn negotiated_capabilities_combine_with_the_environment_policy() {
+        let negotiated = Capabilities {
+            sixel: true,
+            ..Capabilities::default()
+        };
+        let plain = EnvGraphicsPolicy(EnvGraphicsPolicy::KNOWN);
+        assert!(
+            GraphicsEmissionSupport::with_env(negotiated, plain)
+                .should_emit_sprixel(SprixelProtocol::Sixel)
+        );
+        let disabled =
+            EnvGraphicsPolicy(EnvGraphicsPolicy::KNOWN | EnvGraphicsPolicy::DISABLE_SIXEL);
+        assert!(
+            !GraphicsEmissionSupport::with_env(negotiated, disabled)
+                .should_emit_sprixel(SprixelProtocol::Sixel)
+        );
+    }
 }

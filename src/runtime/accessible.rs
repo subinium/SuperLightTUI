@@ -685,6 +685,9 @@ mod session {
         },
         /// Move to the next answerable widget without answering.
         Skip,
+        /// The widget has nothing to answer (no options). Unlike every other
+        /// outcome this one is reached without reading any input.
+        Unanswerable,
         /// Invalid input, already explained; ask again.
         Again,
         Quit,
@@ -740,6 +743,8 @@ mod session {
                 return Ok(());
             };
             let mut retargets = 0;
+            // Consecutive prompts that ended without reading input.
+            let mut unanswerable = 0usize;
             loop {
                 let focused = frame
                     .nodes
@@ -773,9 +778,33 @@ mod session {
                 let slot = node.slot.unwrap_or_default();
                 let outcome = self.prompt(&node)?;
                 self.repeat = matches!(outcome, Outcome::Again);
+                if !matches!(outcome, Outcome::Unanswerable) {
+                    unanswerable = 0;
+                }
                 match outcome {
                     Outcome::Quit => return Ok(()),
                     Outcome::Again => continue,
+                    Outcome::Unanswerable => {
+                        unanswerable += 1;
+                        // Once every answerable widget has been visited
+                        // without reading a line, wait for keys. Moving on
+                        // again would loop forever with no input: a frame
+                        // whose only prompts are empty selects printed
+                        // "No options available." without end.
+                        let next = next_slot(&frame.nodes, slot, false)
+                            .filter(|_| unanswerable < slot_count(&frame.nodes));
+                        let rendered = if let Some(next) = next {
+                            self.set_focus(next);
+                            self.render(Vec::new(), None, extra)?
+                        } else {
+                            unanswerable = 0;
+                            self.raw_keys(extra)?
+                        };
+                        match rendered {
+                            Some(next) => frame = next,
+                            None => return Ok(()),
+                        }
+                    }
                     Outcome::Skip => {
                         if let Some(next) = next_slot(&frame.nodes, slot, false) {
                             self.set_focus(next);
@@ -1114,7 +1143,7 @@ mod session {
             let count = node.info.options.len();
             if count == 0 {
                 self.line("No options available.")?;
-                return Ok(Outcome::Skip);
+                return Ok(Outcome::Unanswerable);
             }
             self.print_options(node)?;
             let current = node
@@ -1262,12 +1291,22 @@ mod session {
         lines
     }
 
-    /// Next answerable slot after `slot` (or at it when `inclusive`),
-    /// wrapping to the first one.
-    fn next_slot(nodes: &[A11yNode], slot: usize, inclusive: bool) -> Option<usize> {
+    /// The distinct answerable slots of a frame, ascending.
+    fn answerable_slots(nodes: &[A11yNode]) -> Vec<usize> {
         let mut slots: Vec<usize> = nodes.iter().filter_map(|node| node.slot).collect();
         slots.sort_unstable();
         slots.dedup();
+        slots
+    }
+
+    fn slot_count(nodes: &[A11yNode]) -> usize {
+        answerable_slots(nodes).len()
+    }
+
+    /// Next answerable slot after `slot` (or at it when `inclusive`),
+    /// wrapping to the first one.
+    fn next_slot(nodes: &[A11yNode], slot: usize, inclusive: bool) -> Option<usize> {
+        let slots = answerable_slots(nodes);
         slots
             .iter()
             .copied()

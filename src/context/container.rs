@@ -1,3 +1,6 @@
+//! `ContainerBuilder`, the fluent builder behind `ui.container()`, and the
+//! `CanvasContext` passed to raw-draw closures.
+
 use super::*;
 
 #[inline]
@@ -119,6 +122,7 @@ struct CanvasLayer {
 
 /// A rejected Canvas backing-storage request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CanvasError {
     /// The requested cell dimensions exceed the canvas geometry budget.
     GeometryBudgetExceeded,
@@ -1341,8 +1345,12 @@ impl<'a> ContainerBuilder<'a> {
             "Width applied only at Xs breakpoint (< 40 cols).",
             "",
             "# Example",
-            "```ignore",
-            "ui.container().w(20).md_w(40).lg_w(60).col(|ui| { ... });",
+            "```",
+            "# slt::TestBackend::new(40, 6).render(|ui| {",
+            "let _ = ui.container().w(20).md_w(40).lg_w(60).col(|ui| {",
+            "    ui.text(\"wider on wider terminals\");",
+            "});",
+            "# });",
             "```"
         ],
         sm = sm_w => ["Width applied only at Sm breakpoint (40-79 cols)."],
@@ -1564,8 +1572,13 @@ impl<'a> ContainerBuilder<'a> {
             "Gap applied only at Md breakpoint (80-119 cols).",
             "",
             "# Example",
-            "```ignore",
-            "ui.container().gap(0).md_gap(2).col(|ui| { ... });",
+            "```",
+            "# slt::TestBackend::new(40, 6).render(|ui| {",
+            "let _ = ui.container().gap(0).md_gap(2).col(|ui| {",
+            "    ui.text(\"first\");",
+            "    ui.text(\"second\");",
+            "});",
+            "# });",
             "```"
         ],
         lg = lg_gap => ["Gap applied only at Lg breakpoint (120-159 cols)."],
@@ -1587,10 +1600,16 @@ impl<'a> ContainerBuilder<'a> {
     /// naturally than `grow(1)` for new readers — the abstract "grow
     /// factor" terminology is replaced by a self-documenting verb.
     ///
-    /// ```ignore
-    /// ui.container().fill().col(|ui| { ... });
+    /// ```
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
+    /// let _ = ui.container().fill().col(|ui| {
+    ///     ui.text("takes the remaining space");
+    /// });
     /// // identical to:
-    /// ui.container().grow(1).col(|ui| { ... });
+    /// let _ = ui.container().grow(1).col(|ui| {
+    ///     ui.text("takes the remaining space");
+    /// });
+    /// # });
     /// ```
     ///
     /// For other weights (e.g. a 2:1 split between two siblings), use
@@ -2006,11 +2025,16 @@ impl<'a> ContainerBuilder<'a> {
     ///
     /// The closure must be `'static` because it is deferred until after layout.
     /// To capture local data, clone or move it into the closure:
-    /// ```ignore
+    /// ```
+    /// # let my_vec = vec!['a', 'b', 'c'];
+    /// # slt::TestBackend::new(40, 6).render(|ui| {
     /// let data = my_vec.clone();
     /// ui.container().w(40).h(20).draw(move |buf, rect| {
-    ///     // use `data` here
+    ///     for (column, ch) in (rect.x..rect.right()).zip(&data) {
+    ///         buf.set_char(column, rect.y, *ch, slt::Style::new());
+    ///     }
     /// });
+    /// # });
     /// ```
     pub fn draw(self, f: impl FnOnce(&mut crate::buffer::Buffer, Rect) + 'static) {
         let draw_id = self.ctx.deferred_draws.len();

@@ -86,6 +86,8 @@ fn main() -> std::io::Result<()> {
                     let verb = match action {
                         HunkAction::Accept => "accepted",
                         HunkAction::Reject => "rejected",
+                        // `HunkAction` may gain actions in a later release.
+                        _ => "updated",
                     };
                     last_event = format!("{verb} hunk {} of file {}", id.hunk + 1, id.file + 1);
                 }

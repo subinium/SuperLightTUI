@@ -7,7 +7,8 @@ impl Context {
     /// Render children in a fixed grid with the given number of columns.
     ///
     /// Children are placed left-to-right, top-to-bottom. Each cell has equal
-    /// width (`area_width / cols`). Rows wrap automatically.
+    /// width (`area_width / cols`). Rows wrap automatically, and a last row
+    /// with fewer children keeps its cells on the same columns.
     ///
     /// # Example
     ///
@@ -22,88 +23,11 @@ impl Context {
     /// ```
     pub fn grid(&mut self, cols: u32, f: impl FnOnce(&mut Context)) -> Response {
         slt_assert(cols > 0, "grid() requires at least 1 column");
-        let interaction_id = self.next_interaction_id();
-        let border = self.theme.border;
-
-        self.commands
-            .push(Command::BeginContainer(BeginContainerArgs {
-                direction: Direction::Column,
-                gap: 0,
-                align: Align::Start,
-                align_self: None,
-                justify: Justify::Start,
-                border: None,
-                border_sides: BorderSides::all(),
-                border_style: Style::new().fg(border),
-                bg_color: None,
-                padding: Padding::default(),
-                margin: Margin::default(),
-                constraints: Constraints::default(),
-                title: None,
-                grow: 0,
-                group_name: None,
-            }));
-
-        let children_start = self.commands.len();
-        f(self);
-        let child_commands: Vec<Command> = self.commands.drain(children_start..).collect();
-        self.invalidate_geometry_cache_from(children_start);
-
-        let elements = collect_grid_elements(child_commands);
-
-        let cols = cols.max(1) as usize;
-        for row in elements.chunks(cols) {
-            self.skip_interaction_slot();
-            self.commands
-                .push(Command::BeginContainer(BeginContainerArgs {
-                    direction: Direction::Row,
-                    gap: 0,
-                    align: Align::Start,
-                    align_self: None,
-                    justify: Justify::Start,
-                    border: None,
-                    border_sides: BorderSides::all(),
-                    border_style: Style::new().fg(border),
-                    bg_color: None,
-                    padding: Padding::default(),
-                    margin: Margin::default(),
-                    constraints: Constraints::default(),
-                    title: None,
-                    grow: 0,
-                    group_name: None,
-                }));
-
-            for element in row {
-                self.skip_interaction_slot();
-                self.commands
-                    .push(Command::BeginContainer(BeginContainerArgs {
-                        direction: Direction::Column,
-                        gap: 0,
-                        align: Align::Start,
-                        align_self: None,
-                        justify: Justify::Start,
-                        border: None,
-                        border_sides: BorderSides::all(),
-                        border_style: Style::new().fg(border),
-                        bg_color: None,
-                        padding: Padding::default(),
-                        margin: Margin::default(),
-                        constraints: Constraints::default(),
-                        title: None,
-                        grow: 1,
-                        group_name: None,
-                    }));
-                self.commands.extend(element.iter().cloned());
-                self.commands.push(Command::EndContainer);
-            }
-
-            self.commands.push(Command::EndContainer);
-        }
-
-        self.commands.push(Command::EndContainer);
-        self.rollback.last_text_idx = None;
-
-        self.response_for(interaction_id)
+        // No terminal is `u16::MAX` cells wide. The bound keeps the empty
+        // cells that complete a short last row from following an absurd
+        // column count.
+        let cols = cols.clamp(1, u32::from(u16::MAX)) as usize;
+        self.grid_impl(cols, |_| (1, Constraints::default()), f)
     }
 
     /// Render children in a grid with per-column width specifications.
@@ -148,13 +72,79 @@ impl Context {
         columns: &[GridColumn],
         f: impl FnOnce(&mut Context),
     ) -> Response {
-        let cols = columns.len().max(1);
-        let interaction_id = self.next_interaction_id();
-        let border = self.theme.border;
+        self.grid_impl(
+            columns.len().max(1),
+            |column| match columns.get(column).copied().unwrap_or(GridColumn::Auto) {
+                GridColumn::Auto => (1, Constraints::default()),
+                GridColumn::Fixed(w) => (0, Constraints::default().w(w)),
+                GridColumn::Grow(g) => (g, Constraints::default()),
+                GridColumn::Percent(p) => (0, Constraints::default().w_pct(p)),
+            },
+            f,
+        )
+    }
 
+    /// Shared body of [`Context::grid`] and [`Context::grid_columns`]:
+    /// record the children, then wrap them into rows of `cols` cells.
+    /// `cell_spec` gives the grow weight and constraints of a column's cells.
+    fn grid_impl(
+        &mut self,
+        cols: usize,
+        cell_spec: impl Fn(usize) -> (u16, Constraints),
+        f: impl FnOnce(&mut Context),
+    ) -> Response {
+        let interaction_id = self.next_interaction_id();
+        self.begin_grid_container(Direction::Column, 0, Constraints::default());
+
+        let children_start = self.commands.len();
+        f(self);
+        let child_commands: Vec<Command> = self.commands.drain(children_start..).collect();
+        self.invalidate_geometry_cache_from(children_start);
+
+        let mut column = 0;
+        for element in collect_grid_elements(child_commands) {
+            if column == 0 {
+                self.skip_interaction_slot();
+                self.begin_grid_container(Direction::Row, 0, Constraints::default());
+            }
+            let (grow, constraints) = cell_spec(column);
+            self.skip_interaction_slot();
+            self.begin_grid_container(Direction::Column, grow, constraints);
+            // The recorded commands move into their cell; nothing is cloned.
+            self.commands.extend(element);
+            self.commands.push(Command::EndContainer);
+            column += 1;
+            if column == cols {
+                self.commands.push(Command::EndContainer);
+                column = 0;
+            }
+        }
+        if column > 0 {
+            // A short last row still gets every column: without the empty
+            // cells its children would share the row among themselves and
+            // drift off the columns of the rows above.
+            for column in column..cols {
+                let (grow, constraints) = cell_spec(column);
+                self.skip_interaction_slot();
+                self.begin_grid_container(Direction::Column, grow, constraints);
+                self.commands.push(Command::EndContainer);
+            }
+            self.commands.push(Command::EndContainer);
+        }
+
+        self.commands.push(Command::EndContainer);
+        self.rollback.last_text_idx = None;
+
+        self.response_for(interaction_id)
+    }
+
+    /// Open one of the grid's plain containers (the grid itself, a row or a
+    /// cell): no gap, border, padding or background.
+    fn begin_grid_container(&mut self, direction: Direction, grow: u16, constraints: Constraints) {
+        let border = self.theme.border;
         self.commands
             .push(Command::BeginContainer(BeginContainerArgs {
-                direction: Direction::Column,
+                direction,
                 gap: 0,
                 align: Align::Start,
                 align_self: None,
@@ -165,130 +155,82 @@ impl Context {
                 bg_color: None,
                 padding: Padding::default(),
                 margin: Margin::default(),
-                constraints: Constraints::default(),
+                constraints,
                 title: None,
-                grow: 0,
+                grow,
                 group_name: None,
             }));
-
-        let children_start = self.commands.len();
-        f(self);
-        let child_commands: Vec<Command> = self.commands.drain(children_start..).collect();
-        self.invalidate_geometry_cache_from(children_start);
-
-        let elements = collect_grid_elements(child_commands);
-
-        for row in elements.chunks(cols) {
-            self.skip_interaction_slot();
-            self.commands
-                .push(Command::BeginContainer(BeginContainerArgs {
-                    direction: Direction::Row,
-                    gap: 0,
-                    align: Align::Start,
-                    align_self: None,
-                    justify: Justify::Start,
-                    border: None,
-                    border_sides: BorderSides::all(),
-                    border_style: Style::new().fg(border),
-                    bg_color: None,
-                    padding: Padding::default(),
-                    margin: Margin::default(),
-                    constraints: Constraints::default(),
-                    title: None,
-                    grow: 0,
-                    group_name: None,
-                }));
-
-            for (col_idx, element) in row.iter().enumerate() {
-                let spec = columns.get(col_idx).copied().unwrap_or(GridColumn::Auto);
-                let (grow, constraints) = match spec {
-                    GridColumn::Auto => (1, Constraints::default()),
-                    GridColumn::Fixed(w) => (0, Constraints::default().w(w)),
-                    GridColumn::Grow(g) => (g, Constraints::default()),
-                    GridColumn::Percent(p) => (0, Constraints::default().w_pct(p)),
-                };
-
-                self.skip_interaction_slot();
-                self.commands
-                    .push(Command::BeginContainer(BeginContainerArgs {
-                        direction: Direction::Column,
-                        gap: 0,
-                        align: Align::Start,
-                        align_self: None,
-                        justify: Justify::Start,
-                        border: None,
-                        border_sides: BorderSides::all(),
-                        border_style: Style::new().fg(border),
-                        bg_color: None,
-                        padding: Padding::default(),
-                        margin: Margin::default(),
-                        constraints,
-                        title: None,
-                        grow,
-                        group_name: None,
-                    }));
-                self.commands.extend(element.iter().cloned());
-                self.commands.push(Command::EndContainer);
-            }
-
-            self.commands.push(Command::EndContainer);
-        }
-
-        self.commands.push(Command::EndContainer);
-        self.rollback.last_text_idx = None;
-
-        self.response_for(interaction_id)
     }
 }
 
-/// Group `child_commands` into per-cell command vectors for `grid()` / `grid_with()`.
+/// Group `child_commands` into per-cell command vectors for `grid()` / `grid_columns()`.
 ///
-/// Each container subtree (`BeginContainer`/`BeginScrollable` … matching `EndContainer`)
-/// becomes one element. Bare `InteractionMarker`s are flushed onto the next element so
-/// hit-testing slots stay attached to the cell that owns them. Trailing markers with
-/// no following command form their own (empty-content) element.
+/// Each container subtree (`BeginContainer`/`BeginScrollable` … matching
+/// `EndContainer`) and each leaf command becomes one element.
+///
+/// Commands that take no cell of their own are carried onto the next element:
+/// - Marker commands describe the node that follows them (its focus slot, its
+///   hit-testing slot, its flex settings). A marker split from its node would
+///   add an empty cell and lose what it marks.
+/// - An overlay (`BeginOverlay` … `EndOverlay`) floats above the layout. Kept
+///   whole, it stays an overlay; split at its boundaries it would unbalance
+///   the cells around it.
+///
+/// A trailing carry with no following command forms its own (empty-content)
+/// element.
 fn collect_grid_elements(child_commands: Vec<Command>) -> Vec<Vec<Command>> {
     let mut elements: Vec<Vec<Command>> = Vec::new();
-    let mut iter = child_commands.into_iter().peekable();
-    let mut pending_markers: Vec<Command> = Vec::new();
+    let mut iter = child_commands.into_iter();
+    let mut carried: Vec<Command> = Vec::new();
     while let Some(cmd) = iter.next() {
         match cmd {
-            Command::InteractionMarker(_) => {
-                pending_markers.push(cmd);
+            Command::FocusMarker(_)
+            | Command::InteractionMarker(_)
+            | Command::ShrinkMarker
+            | Command::WrapMarker(_)
+            | Command::BasisMarker(_) => {
+                carried.push(cmd);
+            }
+            Command::BeginOverlay { .. } => {
+                carried.push(cmd);
+                take_subtree(&mut iter, &mut carried);
             }
             Command::BeginContainer(_) | Command::BeginScrollable(_) => {
-                let mut depth = 1_u32;
-                let mut element: Vec<Command> = std::mem::take(&mut pending_markers);
+                let mut element: Vec<Command> = std::mem::take(&mut carried);
                 element.push(cmd);
-                for next in iter.by_ref() {
-                    match next {
-                        Command::BeginContainer(_) | Command::BeginScrollable(_) => {
-                            depth += 1;
-                        }
-                        Command::EndContainer => {
-                            depth = depth.saturating_sub(1);
-                        }
-                        _ => {}
-                    }
-                    let at_end = matches!(next, Command::EndContainer) && depth == 0;
-                    element.push(next);
-                    if at_end {
-                        break;
-                    }
-                }
+                take_subtree(&mut iter, &mut element);
                 elements.push(element);
             }
-            Command::EndContainer => {}
+            Command::EndContainer | Command::EndOverlay => {}
             _ => {
-                let mut element = std::mem::take(&mut pending_markers);
+                let mut element = std::mem::take(&mut carried);
                 element.push(cmd);
                 elements.push(element);
             }
         }
     }
-    // Flush any trailing markers (edge case: marker with no following command)
-    if !pending_markers.is_empty() {
-        elements.push(pending_markers);
+    // Flush a trailing carry (edge case: marker with no following command)
+    if !carried.is_empty() {
+        elements.push(carried);
     }
     elements
+}
+
+/// Move the rest of a subtree whose opening command was just taken from
+/// `commands` into `out`, up to and including its matching end.
+fn take_subtree(commands: &mut impl Iterator<Item = Command>, out: &mut Vec<Command>) {
+    let mut depth = 1_u32;
+    for command in commands {
+        match command {
+            Command::BeginContainer(_)
+            | Command::BeginScrollable(_)
+            | Command::BeginOverlay { .. } => depth += 1,
+            Command::EndContainer | Command::EndOverlay => depth -= 1,
+            _ => {}
+        }
+        out.push(command);
+        if depth == 0 {
+            break;
+        }
+    }
 }

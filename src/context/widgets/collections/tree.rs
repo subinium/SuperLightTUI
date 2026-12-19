@@ -7,11 +7,15 @@ use crate::{DirectoryTreeState, TreeNode};
 impl Context {
     /// Render a tree view. Left/Right to collapse/expand, Up/Down to navigate.
     pub fn tree(&mut self, state: &mut TreeState) -> Response {
-        let entries = state.flatten();
-        if entries.is_empty() {
+        // The row count is walked once here and again only after a toggle,
+        // the one thing in this call that changes it. A toggle acts on the
+        // selected row and adds or removes rows below it, so the selection
+        // itself stays in range.
+        let mut visible = state.visible_len();
+        if visible == 0 {
             return Response::none();
         }
-        state.selected = state.selected.min(entries.len().saturating_sub(1));
+        state.selected = state.selected.min(visible - 1);
         let old_selected = state.selected;
         let focused = self.register_focusable();
         let (_interaction_id, mut response) = self.begin_widget_interaction(focused);
@@ -20,33 +24,26 @@ impl Context {
         if focused {
             let mut consumed_indices = Vec::new();
             for (i, key) in self.available_key_presses() {
-                let entries = state.flatten();
-                if entries.is_empty() {
-                    state.selected = 0;
-                    break;
-                }
-                state.selected = state.selected.min(entries.len() - 1);
-                let max_index = entries.len() - 1;
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
                         let _ =
-                            handle_vertical_nav(&mut state.selected, max_index, key.code.clone());
+                            handle_vertical_nav(&mut state.selected, visible - 1, key.code.clone());
                         changed = changed || state.selected != old_selected;
                         consumed_indices.push(i);
                     }
                     KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
                         state.toggle_at(state.selected);
-                        state.selected =
-                            state.selected.min(state.flatten().len().saturating_sub(1));
+                        visible = state.visible_len();
                         changed = true;
                         consumed_indices.push(i);
                     }
                     KeyCode::Left => {
-                        let entry = &entries[state.selected.min(entries.len() - 1)];
-                        if entry.expanded {
+                        if state
+                            .visible_node(state.selected)
+                            .is_some_and(|node| node.expanded)
+                        {
                             state.toggle_at(state.selected);
-                            state.selected =
-                                state.selected.min(state.flatten().len().saturating_sub(1));
+                            visible = state.visible_len();
                             changed = true;
                         }
                         consumed_indices.push(i);
@@ -76,33 +73,28 @@ impl Context {
                 group_name: None,
             }));
 
-        let entries = state.flatten();
-        for (idx, entry) in entries.iter().enumerate() {
-            let indent = "  ".repeat(entry.depth);
-            let icon = if entry.is_leaf {
-                "  "
-            } else if entry.expanded {
-                "▾ "
+        let selected = state.selected;
+        let (selected_cursor, selected_style) = tree_selected_row(&self.theme, focused);
+        let text_style = Style::new().fg(self.theme.text);
+        let mut idx = 0usize;
+        state.for_each_visible(|depth, node| {
+            let (cursor, style) = if idx == selected {
+                (selected_cursor, selected_style)
             } else {
-                "▸ "
+                (" ", text_style)
             };
-            let is_selected = idx == state.selected;
-            let style = if is_selected && focused {
-                Style::new().bold().fg(self.theme.primary)
-            } else if is_selected {
-                Style::new().fg(self.theme.primary)
-            } else {
-                Style::new().fg(self.theme.text)
-            };
-            let cursor = if is_selected && focused { "▸" } else { " " };
+            let icon = tree_node_icon(node);
             let mut row =
-                String::with_capacity(cursor.len() + indent.len() + icon.len() + entry.label.len());
+                self.pooled_string(cursor.len() + depth * 2 + icon.len() + node.label.len());
             row.push_str(cursor);
-            row.push_str(&indent);
+            for _ in 0..depth {
+                row.push_str("  ");
+            }
             row.push_str(icon);
-            row.push_str(&entry.label);
+            row.push_str(&node.label);
             self.styled(row, style);
-        }
+            idx += 1;
+        });
 
         self.commands.push(Command::EndContainer);
         self.rollback.last_text_idx = None;
@@ -112,12 +104,14 @@ impl Context {
 
     /// Render a directory tree with guide lines and tree connectors.
     pub fn directory_tree(&mut self, state: &mut DirectoryTreeState) -> Response {
-        let entries = state.tree.flatten();
-        if entries.is_empty() {
+        // See `tree` for why the row count is refreshed only after a toggle.
+        let tree = &mut state.tree;
+        let mut visible = tree.visible_len();
+        if visible == 0 {
             return Response::none();
         }
-        state.tree.selected = state.tree.selected.min(entries.len().saturating_sub(1));
-        let old_selected = state.tree.selected;
+        tree.selected = tree.selected.min(visible - 1);
+        let old_selected = tree.selected;
         let focused = self.register_focusable();
         let (_interaction_id, mut response) = self.begin_widget_interaction(focused);
         let mut changed = false;
@@ -125,52 +119,37 @@ impl Context {
         if focused {
             let mut consumed_indices = Vec::new();
             for (i, key) in self.available_key_presses() {
-                let entries = state.tree.flatten();
-                if entries.is_empty() {
-                    state.tree.selected = 0;
-                    break;
-                }
-                state.tree.selected = state.tree.selected.min(entries.len() - 1);
-                let max_index = entries.len() - 1;
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
-                        let _ = handle_vertical_nav(
-                            &mut state.tree.selected,
-                            max_index,
-                            key.code.clone(),
-                        );
-                        changed = changed || state.tree.selected != old_selected;
+                        let _ =
+                            handle_vertical_nav(&mut tree.selected, visible - 1, key.code.clone());
+                        changed = changed || tree.selected != old_selected;
                         consumed_indices.push(i);
                     }
                     KeyCode::Right => {
-                        let entry = &entries[state.tree.selected.min(entries.len() - 1)];
-                        if !entry.is_leaf && !entry.expanded {
-                            state.tree.toggle_at(state.tree.selected);
-                            state.tree.selected = state
-                                .tree
-                                .selected
-                                .min(state.tree.flatten().len().saturating_sub(1));
+                        if tree
+                            .visible_node(tree.selected)
+                            .is_some_and(|node| !node.is_leaf() && !node.expanded)
+                        {
+                            tree.toggle_at(tree.selected);
+                            visible = tree.visible_len();
                             changed = true;
                         }
                         consumed_indices.push(i);
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        state.tree.toggle_at(state.tree.selected);
-                        state.tree.selected = state
-                            .tree
-                            .selected
-                            .min(state.tree.flatten().len().saturating_sub(1));
+                        tree.toggle_at(tree.selected);
+                        visible = tree.visible_len();
                         changed = true;
                         consumed_indices.push(i);
                     }
                     KeyCode::Left => {
-                        let entry = &entries[state.tree.selected.min(entries.len() - 1)];
-                        if entry.expanded {
-                            state.tree.toggle_at(state.tree.selected);
-                            state.tree.selected = state
-                                .tree
-                                .selected
-                                .min(state.tree.flatten().len().saturating_sub(1));
+                        if tree
+                            .visible_node(tree.selected)
+                            .is_some_and(|node| node.expanded)
+                        {
+                            tree.toggle_at(tree.selected);
+                            visible = tree.visible_len();
                             changed = true;
                         }
                         consumed_indices.push(i);
@@ -200,91 +179,86 @@ impl Context {
                 group_name: None,
             }));
 
-        let mut rows = Vec::new();
-        flatten_directory_rows(&state.tree.nodes, Vec::new(), &mut rows);
-        for (idx, row_entry) in rows.iter().enumerate() {
-            let mut row = String::new();
-            let cursor = if idx == state.tree.selected && focused {
-                "▸"
+        let selected = tree.selected;
+        let show_icons = state.show_icons;
+        let (selected_cursor, selected_style) = tree_selected_row(&self.theme, focused);
+        let text_style = Style::new().fg(self.theme.text);
+        let mut idx = 0usize;
+        let mut guides = Vec::new();
+        visit_directory_rows(&tree.nodes, &mut guides, &mut |guides, node, is_last| {
+            let (cursor, style) = if idx == selected {
+                (selected_cursor, selected_style)
             } else {
-                " "
+                (" ", text_style)
             };
+            let icon = if show_icons { tree_node_icon(node) } else { "" };
+            let connectors = if guides.is_empty() {
+                0
+            } else {
+                guides.len() * "│   ".len() + "└── ".len()
+            };
+            let mut row =
+                self.pooled_string(cursor.len() + 1 + connectors + icon.len() + node.label.len());
             row.push_str(cursor);
             row.push(' ');
-
-            if row_entry.depth > 0 {
-                for has_more in &row_entry.branch_mask {
-                    if *has_more {
-                        row.push_str("│   ");
-                    } else {
-                        row.push_str("    ");
-                    }
+            if !guides.is_empty() {
+                for has_more in guides {
+                    row.push_str(if *has_more { "│   " } else { "    " });
                 }
-                if row_entry.is_last {
-                    row.push_str("└── ");
-                } else {
-                    row.push_str("├── ");
-                }
+                row.push_str(if is_last { "└── " } else { "├── " });
             }
-
-            let icon = if row_entry.is_leaf {
-                "  "
-            } else if row_entry.expanded {
-                "▾ "
-            } else {
-                "▸ "
-            };
-            if state.show_icons {
-                row.push_str(icon);
-            }
-            row.push_str(&row_entry.label);
-
-            let style = if idx == state.tree.selected && focused {
-                Style::new().bold().fg(self.theme.primary)
-            } else if idx == state.tree.selected {
-                Style::new().fg(self.theme.primary)
-            } else {
-                Style::new().fg(self.theme.text)
-            };
+            row.push_str(icon);
+            row.push_str(&node.label);
             self.styled(row, style);
-        }
+            idx += 1;
+        });
 
         self.commands.push(Command::EndContainer);
         self.rollback.last_text_idx = None;
-        response.changed = changed || state.tree.selected != old_selected;
+        response.changed = changed || tree.selected != old_selected;
         response
     }
 }
 
-struct DirectoryRenderRow {
-    depth: usize,
-    label: String,
-    is_leaf: bool,
-    expanded: bool,
-    is_last: bool,
-    branch_mask: Vec<bool>,
+/// Cursor glyph and style of the selected row of a tree.
+fn tree_selected_row(theme: &crate::Theme, focused: bool) -> (&'static str, Style) {
+    if focused {
+        ("▸", Style::new().bold().fg(theme.primary))
+    } else {
+        (" ", Style::new().fg(theme.primary))
+    }
 }
 
-fn flatten_directory_rows(
-    nodes: &[TreeNode],
-    branch_mask: Vec<bool>,
-    out: &mut Vec<DirectoryRenderRow>,
+/// Expansion marker in front of a node label; leaves get matching padding.
+fn tree_node_icon(node: &TreeNode) -> &'static str {
+    if node.is_leaf() {
+        "  "
+    } else if node.expanded {
+        "▾ "
+    } else {
+        "▸ "
+    }
+}
+
+/// Visit every visible row of a directory tree from top to bottom as
+/// `(guides, node, is_last)`.
+///
+/// `guides` has one entry per ancestor, `true` while that ancestor still has
+/// a sibling below it (its `│` continues through this row), and `is_last`
+/// tells whether the node closes its own sibling list. One guide stack is
+/// shared by the whole walk, so no row owns a copy of it or of its label.
+fn visit_directory_rows<'a>(
+    nodes: &'a [TreeNode],
+    guides: &mut Vec<bool>,
+    visit: &mut impl FnMut(&[bool], &'a TreeNode, bool),
 ) {
     for (idx, node) in nodes.iter().enumerate() {
         let is_last = idx + 1 == nodes.len();
-        out.push(DirectoryRenderRow {
-            depth: branch_mask.len(),
-            label: node.label.clone(),
-            is_leaf: node.children.is_empty(),
-            expanded: node.expanded,
-            is_last,
-            branch_mask: branch_mask.clone(),
-        });
-
+        visit(guides, node, is_last);
         if node.expanded && !node.children.is_empty() {
-            let mut next_mask = branch_mask.clone();
-            next_mask.push(!is_last);
-            flatten_directory_rows(&node.children, next_mask, out);
+            guides.push(!is_last);
+            visit_directory_rows(&node.children, guides, visit);
+            guides.pop();
         }
     }
 }

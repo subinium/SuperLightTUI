@@ -32,6 +32,7 @@ use crate::{ColorDepth, Theme, style};
 /// assert_eq!(config.effective_mouse_mode(), MouseMode::Hover);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MouseMode {
     /// No mouse reporting.
     Off,

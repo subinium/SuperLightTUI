@@ -367,6 +367,34 @@ async fn async_sender_notifies_on_send_and_last_clone_drop() {
     assert_ne!(wake.generation(), before_drop);
 }
 
+/// The render loop's wake check runs on a plain thread with no runtime
+/// entered, so it must not need a time driver. A plain `#[test]` (no tokio
+/// runtime at all) proves that: the old `block_on(timeout(ZERO, ..))` form
+/// could not even be called here.
+#[cfg(feature = "async")]
+#[test]
+fn wake_permit_check_needs_no_runtime_and_consumes_one_permit() {
+    let notify = tokio::sync::Notify::new();
+    assert!(!super::async_run::take_wake_permit(&notify));
+    assert!(
+        !super::async_run::take_wake_permit(&notify),
+        "polling stores nothing"
+    );
+
+    notify.notify_one();
+    assert!(super::async_run::take_wake_permit(&notify));
+    assert!(
+        !super::async_run::take_wake_permit(&notify),
+        "one permit, one wake"
+    );
+
+    // Permits coalesce: many notifications before a check are one wake.
+    notify.notify_one();
+    notify.notify_one();
+    assert!(super::async_run::take_wake_permit(&notify));
+    assert!(!super::async_run::take_wake_permit(&notify));
+}
+
 // ── Issue #268: Ctrl+F12 devtools inspector toggle ───────────────────
 
 #[test]
@@ -520,10 +548,26 @@ fn suspend_handler_installs_delivers_and_tears_down() {
     let _ = signal_hook::low_level::raise(signal_hook::consts::SIGCONT);
     std::thread::sleep(Duration::from_millis(50));
 
+    // While a run loop handles suspend, SIGTSTP must not take the default
+    // stop: the handler thread restores the terminal first.
+    assert_eq!(super::suspend::default_stop_enabled(), Some(false));
+
+    // A second, overlapping run loop keeps it that way until both are gone.
+    let nested = install_suspend_handler(terminal::test_session_snapshot());
+    drop(guard);
+    if nested.is_ok() {
+        assert_eq!(super::suspend::default_stop_enabled(), Some(false));
+    }
+
     // Dropping the guard closes the registration and joins the thread.
     // If `Handle::close` failed to wake `Signals::forever`, this hangs and
     // the test times out — a real regression signal.
-    drop(guard);
+    drop(nested);
+
+    // With no run loop left, SIGTSTP stops the process again. signal-hook
+    // keeps its process-level handler installed forever, so without this the
+    // program could no longer be suspended after its first run loop ended.
+    assert_eq!(super::suspend::default_stop_enabled(), Some(true));
 }
 
 // ── Mouse reporting mode (issue #444) ──────────────────────────────────
@@ -603,4 +647,127 @@ fn mouse_mode_filter_matches_the_reporting_level() {
     assert!(!MouseMode::Click.admits(&moved));
     assert!(MouseMode::Drag.admits(&drag) && !MouseMode::Drag.admits(&moved));
     assert!(MouseMode::Hover.admits(&moved));
+}
+
+/// A previous panic hook that shows its own SLT session (a crash-report
+/// screen) must be able to start and end it from inside the hook.
+#[test]
+fn previous_panic_hook_may_start_and_end_a_session() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static STATE_LOCKED_IN_HOOK: AtomicBool = AtomicBool::new(false);
+    static SESSIONS_FROM_HOOK: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        static PANICKING_SESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    let _serial = PANIC_HOOK_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let original = std::sync::Arc::new(std::panic::take_hook());
+    let forward = std::sync::Arc::clone(&original);
+    std::panic::set_hook(Box::new(move |info| {
+        // Panics of unrelated tests pass straight through.
+        if PANICKING_SESSION.with(std::cell::Cell::get) {
+            // Probe first: starting a session with the state locked would
+            // hang this thread instead of failing the test.
+            if PANIC_HOOK_STATE.try_lock().is_ok() {
+                drop(install_panic_hook());
+                SESSIONS_FROM_HOOK.fetch_add(1, Ordering::SeqCst);
+            } else {
+                STATE_LOCKED_IN_HOOK.store(true, Ordering::SeqCst);
+            }
+        }
+        forward(info);
+    }));
+
+    let caught = std::panic::catch_unwind(|| {
+        PANICKING_SESSION.with(|flag| flag.set(true));
+        with_session_panic_hook(|| panic!("session panic"));
+    });
+    PANICKING_SESSION.with(|flag| flag.set(false));
+    drop(std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |info| original(info)));
+
+    assert!(caught.is_err());
+    assert!(
+        !STATE_LOCKED_IN_HOOK.load(Ordering::SeqCst),
+        "the previous hook must run without the panic hook state locked"
+    );
+    assert_eq!(SESSIONS_FROM_HOOK.load(Ordering::SeqCst), 1);
+    let state = PANIC_HOOK_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(state.active_sessions, 0);
+    assert!(!state.installed);
+    assert!(state.previous.is_none());
+}
+
+/// The frame-rate cap is waited out by reading input, in whole milliseconds
+/// so the poller's rounding cannot stretch the frame period.
+#[test]
+fn fps_cap_wait_reads_input_until_the_frame_deadline() {
+    let ms = Duration::from_millis;
+    for precise in [true, false] {
+        assert_eq!(fps_cap_step(None, false, precise), FpsCapStep::Done);
+        assert_eq!(fps_cap_step(None, true, precise), FpsCapStep::Done);
+        // Less than the poller can time: sleep the rest, never poll(0) in a
+        // loop.
+        let rest = Duration::from_micros(670);
+        assert_eq!(
+            fps_cap_step(Some(rest), false, precise),
+            FpsCapStep::Sleep(rest)
+        );
+        // A full batch is not grown; the unread input waits for the next
+        // frame.
+        assert_eq!(
+            fps_cap_step(Some(ms(12)), true, precise),
+            FpsCapStep::Sleep(ms(12))
+        );
+    }
+
+    // A precise poller waits once, rounded down to whole milliseconds.
+    assert_eq!(
+        fps_cap_step(Some(Duration::from_micros(11_670)), false, true),
+        FpsCapStep::Poll(ms(11))
+    );
+    assert_eq!(
+        fps_cap_step(Some(ms(1)), false, true),
+        FpsCapStep::Poll(ms(1))
+    );
+    assert_eq!(
+        fps_cap_step(Some(Duration::from_micros(2_000_750)), false, true),
+        FpsCapStep::Poll(ms(2_000))
+    );
+    // A coarse poller is never asked to wait: read, then sleep one slice.
+    assert_eq!(
+        fps_cap_step(Some(Duration::from_micros(11_670)), false, false),
+        FpsCapStep::Drain(ms(1))
+    );
+    assert_eq!(
+        fps_cap_step(Some(ms(1)), false, false),
+        FpsCapStep::Drain(ms(1))
+    );
+
+    // Following the steps always ends, and never waits past the deadline.
+    for (precise, expected_steps) in [(true, 3), (false, 18)] {
+        let mut remaining = Duration::from_micros(16_667);
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            let left = (!remaining.is_zero()).then_some(remaining);
+            match fps_cap_step(left, false, precise) {
+                FpsCapStep::Done => break,
+                FpsCapStep::Poll(wait) | FpsCapStep::Drain(wait) => {
+                    assert!(!wait.is_zero() && wait <= remaining);
+                    remaining -= wait;
+                }
+                FpsCapStep::Sleep(rest) => {
+                    assert_eq!(rest, remaining);
+                    remaining = Duration::ZERO;
+                }
+            }
+        }
+        assert_eq!(steps, expected_steps, "precise poller: {precise}");
+    }
 }

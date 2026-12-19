@@ -425,13 +425,20 @@ impl Cell {
         normalize_cell_symbol(&self.symbol)
     }
 
-    /// The symbol to write to the terminal, borrowed when it is already a
-    /// normalization fixed point (#486).
+    /// The symbol to write to the terminal: [`Cell::normalized_symbol`]
+    /// without its allocation (#486).
     ///
-    /// One printable-ASCII byte and one non-control scalar (the forms every
-    /// setter stores for ASCII, CJK, box drawing and most symbols) are
-    /// returned as-is; anything else is defensively re-normalized because
-    /// `symbol` is a public field. Equal to [`Cell::normalized_symbol`].
+    /// The flush calls this for every changed cell, so it borrows wherever
+    /// the normalized form is a slice of the stored symbol: one printable
+    /// ASCII byte or one non-control scalar (what the setters store for
+    /// ASCII, CJK, box drawing and most symbols) without segmenting, and any
+    /// other cluster (combining marks, ZWJ emoji, flags, Indic and Thai
+    /// syllables) after one segmenter step. `symbol` is a public field, so
+    /// the remaining forms are still normalized: extra graphemes and the
+    /// bytes past [`MAX_CELL_SYMBOL_BYTES`] are sliced off, and a cluster led
+    /// by a control becomes the replacement glyph. Only a control inside a
+    /// cluster, which UAX #29 segmentation never produces, takes the owned
+    /// path.
     #[inline]
     #[cfg_attr(
         not(feature = "crossterm"),
@@ -441,21 +448,38 @@ impl Cell {
         )
     )]
     pub(crate) fn emit_symbol(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+
         let symbol = self.symbol.as_str();
         let bytes = symbol.as_bytes();
         if bytes.len() == 1 {
             if is_printable_ascii_byte(bytes[0]) {
-                return std::borrow::Cow::Borrowed(symbol);
+                return Cow::Borrowed(symbol);
             }
         } else {
             let mut chars = symbol.chars();
             if let (Some(ch), None) = (chars.next(), chars.next())
                 && !is_control_char(ch)
             {
-                return std::borrow::Cow::Borrowed(symbol);
+                return Cow::Borrowed(symbol);
             }
         }
-        std::borrow::Cow::Owned(normalize_cell_symbol(symbol).into())
+        let Some(grapheme) = symbol.graphemes(true).next() else {
+            return Cow::Borrowed("");
+        };
+        if grapheme.chars().next().is_some_and(is_control_char) {
+            return Cow::Borrowed("\u{FFFD}");
+        }
+        if grapheme.chars().any(is_control_char) {
+            return Cow::Owned(normalize_grapheme(grapheme).into());
+        }
+        // A prefix of a cluster cut at a scalar boundary is still one
+        // cluster, exactly as `normalize_grapheme` truncates it.
+        let mut end = grapheme.len().min(MAX_CELL_SYMBOL_BYTES);
+        while !grapheme.is_char_boundary(end) {
+            end -= 1;
+        }
+        Cow::Borrowed(&grapheme[..end])
     }
 
     /// Set the cell's style.

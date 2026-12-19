@@ -47,6 +47,27 @@ pub(crate) trait HistoryDoc: Clone + PartialEq {
 
     /// Approximate retained heap bytes of `delta`.
     fn delta_bytes(delta: &Self::Delta) -> usize;
+
+    /// The units of a document (rows for a textarea, bytes for a text
+    /// input) that applying `delta` in the given direction rewrites.
+    fn rewritten(delta: &Self::Delta, forward: bool) -> std::ops::Range<usize>;
+
+    /// Number of such units in the document.
+    fn units(&self) -> usize;
+}
+
+/// Told which units of the live document are about to be rewritten, with
+/// the document as it is just before (see [`HistoryDoc::rewritten`]).
+///
+/// Lets the owner of the document keep the old content of exactly the part
+/// an undo or redo replaces, instead of a copy of the whole document.
+pub(crate) type BeforeRewrite<'a, D> = &'a mut dyn FnMut(&D, std::ops::Range<usize>);
+
+/// The live document while [`DeltaHistory::walk`] keeps it in step with the
+/// base.
+struct Live<'a, D> {
+    doc: &'a mut D,
+    before_rewrite: BeforeRewrite<'a, D>,
 }
 
 /// Length in bytes of the longest common prefix of `a` and `b`, at a char
@@ -216,6 +237,15 @@ impl HistoryDoc for Vec<String> {
                 .map(|row| row.len() + STRING_OVERHEAD)
                 .sum::<usize>()
     }
+
+    fn rewritten(delta: &RowsDelta, forward: bool) -> std::ops::Range<usize> {
+        let removed = if forward { &delta.old } else { &delta.new };
+        delta.row..delta.row + removed.len()
+    }
+
+    fn units(&self) -> usize {
+        self.len()
+    }
 }
 
 /// Edit between two single-line values: `old` at byte `at` becomes `new`.
@@ -251,6 +281,15 @@ impl HistoryDoc for String {
 
     fn delta_bytes(delta: &TextDelta) -> usize {
         std::mem::size_of::<TextDelta>() + delta.old.len() + delta.new.len()
+    }
+
+    fn rewritten(delta: &TextDelta, forward: bool) -> std::ops::Range<usize> {
+        let removed = if forward { &delta.old } else { &delta.new };
+        delta.at..delta.at + removed.len()
+    }
+
+    fn units(&self) -> usize {
+        self.len()
     }
 }
 
@@ -307,25 +346,24 @@ impl<D: HistoryDoc, M: Clone> DeltaHistory<D, M> {
 
     /// Walk the base to state `target`, applying the same steps to `live`
     /// when `live` is `Some` (it must equal the base).
-    fn walk(&mut self, target: usize, mut live: Option<&mut D>) {
+    fn walk(&mut self, target: usize, mut live: Option<Live<'_, D>>) {
         let Some(base) = self.base.as_mut() else {
             return;
         };
-        while self.base_index < target {
-            let delta = &self.deltas[self.base_index];
-            base.apply(delta, true);
-            if let Some(live) = live.as_deref_mut() {
-                live.apply(delta, true);
+        let mut step = |delta: &D::Delta, forward: bool| {
+            base.apply(delta, forward);
+            if let Some(live) = live.as_mut() {
+                (live.before_rewrite)(live.doc, D::rewritten(delta, forward));
+                live.doc.apply(delta, forward);
             }
+        };
+        while self.base_index < target {
+            step(&self.deltas[self.base_index], true);
             self.base_index += 1;
         }
         while self.base_index > target {
             self.base_index -= 1;
-            let delta = &self.deltas[self.base_index];
-            base.apply(delta, false);
-            if let Some(live) = live.as_deref_mut() {
-                live.apply(delta, false);
-            }
+            step(&self.deltas[self.base_index], false);
         }
     }
 
@@ -389,16 +427,30 @@ impl<D: HistoryDoc, M: Clone> DeltaHistory<D, M> {
 
     /// Replace `live` with the content of state `target` and return its
     /// metadata. `live_is_base` promises that `live` equals the base, which
-    /// skips the comparison.
-    pub(crate) fn load(&mut self, target: usize, live: &mut D, live_is_base: bool) -> M {
+    /// skips the comparison. `before_rewrite` hears about every part of
+    /// `live` that is replaced, before it is.
+    pub(crate) fn load(
+        &mut self,
+        target: usize,
+        live: &mut D,
+        live_is_base: bool,
+        before_rewrite: BeforeRewrite<'_, D>,
+    ) -> M {
         let in_sync = live_is_base || self.base.as_ref() == Some(&*live);
         if in_sync {
-            self.walk(target, Some(live));
+            self.walk(
+                target,
+                Some(Live {
+                    doc: live,
+                    before_rewrite,
+                }),
+            );
         } else {
             // `live` was changed outside the history (or never matched):
             // restore the stored content exactly, as a snapshot would.
             self.walk(target, None);
             if let Some(base) = &self.base {
+                before_rewrite(live, 0..live.units());
                 live.clone_from(base);
             }
         }
@@ -508,10 +560,12 @@ impl TextareaHistory {
     }
 
     /// Step back one state, restoring it into `lines`. Returns its metadata.
+    /// `before_rewrite` hears about the rows of `lines` it replaces.
     pub(crate) fn undo(
         &mut self,
         lines: &mut Vec<String>,
         live: TextareaMeta,
+        before_rewrite: BeforeRewrite<'_, Vec<String>>,
     ) -> Option<TextareaMeta> {
         let past = self.len();
         if past == 0 || self.index == 0 {
@@ -527,21 +581,29 @@ impl TextareaHistory {
             live_is_base = true;
         }
         self.index -= 1;
-        Some(self.states.load(self.index, lines, live_is_base))
+        Some(
+            self.states
+                .load(self.index, lines, live_is_base, before_rewrite),
+        )
     }
 
-    /// Step forward one state, restoring it into `lines`.
-    pub(crate) fn redo(&mut self, lines: &mut Vec<String>) -> Option<TextareaMeta> {
+    /// Step forward one state, restoring it into `lines`. `before_rewrite`
+    /// hears about the rows of `lines` it replaces.
+    pub(crate) fn redo(
+        &mut self,
+        lines: &mut Vec<String>,
+        before_rewrite: BeforeRewrite<'_, Vec<String>>,
+    ) -> Option<TextareaMeta> {
         let past = self.len();
         if self.index + 1 < past {
             self.index += 1;
-            return Some(self.states.load(self.index, lines, false));
+            return Some(self.states.load(self.index, lines, false, before_rewrite));
         }
         if self.index + 1 != past || !self.has_tip {
             return None;
         }
         self.index = past;
-        Some(self.states.load(past, lines, false))
+        Some(self.states.load(past, lines, false, before_rewrite))
     }
 }
 

@@ -620,3 +620,174 @@ fn issue_449_cpr_reply_is_demultiplexed_but_f3_is_not() {
     assert!(replies.is_empty());
     assert_eq!(input, b"\x1b[1;2R");
 }
+
+// ---- Queries outside a session: raw mode and the capability cache ----
+
+/// Stand-in for the terminal's raw-mode switch.
+#[derive(Default)]
+struct RawModeSwitch {
+    enabled: std::cell::Cell<bool>,
+    enables: std::cell::Cell<u32>,
+    disables: std::cell::Cell<u32>,
+    fail_enable: std::cell::Cell<bool>,
+}
+
+impl RawModeSwitch {
+    fn acquire(&self, state: &mut QueryRawModeState) -> bool {
+        state.acquire(
+            || Ok(self.enabled.get()),
+            || {
+                if self.fail_enable.get() {
+                    return Err(io::Error::other("not a terminal"));
+                }
+                self.enabled.set(true);
+                self.enables.set(self.enables.get() + 1);
+                Ok(())
+            },
+        )
+    }
+
+    fn release(&self, state: &mut QueryRawModeState) {
+        state.release(|| {
+            self.enabled.set(false);
+            self.disables.set(self.disables.get() + 1);
+        });
+    }
+}
+
+#[test]
+fn query_outside_a_session_borrows_raw_mode_and_returns_it() {
+    let terminal = RawModeSwitch::default();
+    let mut state = QueryRawModeState::new();
+
+    // A probe holds raw mode across several queries; each query nests.
+    assert!(terminal.acquire(&mut state));
+    assert!(terminal.enabled.get(), "the reply is read in raw mode");
+    assert!(terminal.acquire(&mut state));
+    terminal.release(&mut state);
+    assert!(
+        terminal.enabled.get(),
+        "an inner query must not end the outer borrow"
+    );
+    terminal.release(&mut state);
+    assert!(!terminal.enabled.get(), "the previous mode is restored");
+    assert_eq!((terminal.enables.get(), terminal.disables.get()), (1, 1));
+
+    // The next query starts from scratch.
+    assert!(terminal.acquire(&mut state));
+    terminal.release(&mut state);
+    assert_eq!((terminal.enables.get(), terminal.disables.get()), (2, 2));
+}
+
+#[test]
+fn query_inside_a_session_leaves_raw_mode_alone() {
+    let terminal = RawModeSwitch::default();
+    terminal.enabled.set(true);
+    let mut state = QueryRawModeState::new();
+
+    assert!(terminal.acquire(&mut state));
+    terminal.release(&mut state);
+    assert!(terminal.enabled.get(), "the session still owns raw mode");
+    assert_eq!((terminal.enables.get(), terminal.disables.get()), (0, 0));
+}
+
+#[test]
+fn query_is_refused_when_raw_mode_cannot_be_enabled() {
+    let terminal = RawModeSwitch::default();
+    terminal.fail_enable.set(true);
+    let mut state = QueryRawModeState::new();
+
+    assert!(!terminal.acquire(&mut state));
+    assert!(
+        !state.acquire(|| Err(io::Error::other("no terminal")), || Ok(())),
+        "an unknown mode is not a readable terminal"
+    );
+    // A refused query registered nothing, so a later one borrows normally
+    // and nothing is disabled that was never enabled.
+    terminal.fail_enable.set(false);
+    assert!(terminal.acquire(&mut state));
+    terminal.release(&mut state);
+    assert_eq!((terminal.enables.get(), terminal.disables.get()), (1, 1));
+}
+
+/// A session that starts on one thread while a query on another thread is
+/// borrowing raw mode must keep raw mode when the query finishes, and must
+/// be the one to turn it off.
+#[test]
+fn session_started_during_a_query_takes_over_the_borrowed_raw_mode() {
+    let terminal = RawModeSwitch::default();
+    let mut state = QueryRawModeState::new();
+
+    assert!(terminal.acquire(&mut state));
+    let owned = state
+        .enter_session(
+            || Ok(terminal.enabled.get()),
+            || unreachable!("raw mode is already on"),
+        )
+        .unwrap();
+    assert!(owned, "the session ends what the query started");
+
+    terminal.release(&mut state);
+    assert!(
+        terminal.enabled.get(),
+        "the query must not switch raw mode off under the session"
+    );
+    assert_eq!(terminal.disables.get(), 0);
+
+    // Without a query in flight the session decides from the terminal state.
+    assert!(
+        !state
+            .enter_session(|| Ok(true), || unreachable!("already on"))
+            .unwrap()
+    );
+    terminal.enabled.set(false);
+    let enabled_by_session = std::cell::Cell::new(false);
+    assert!(
+        state
+            .enter_session(
+                || Ok(false),
+                || {
+                    enabled_by_session.set(true);
+                    Ok(())
+                }
+            )
+            .unwrap()
+    );
+    assert!(enabled_by_session.get());
+    assert!(
+        state
+            .enter_session(|| Ok(false), || Err(io::Error::other("not a terminal")))
+            .is_err()
+    );
+}
+
+#[test]
+fn capability_cache_keeps_only_a_settled_probe() {
+    let confirmed = Capabilities {
+        kitty_keyboard: true,
+        sync_output: true,
+        ..Capabilities::default()
+    };
+    let cache = CapabilityCache::new();
+    assert_eq!(cache.get(), None);
+
+    // The probe could not be sent: the fallback is reported, not remembered.
+    let fallback = cache.resolve(|| CapabilityProbe {
+        capabilities: Capabilities::default(),
+        settled: false,
+    });
+    assert_eq!(fallback, Capabilities::default());
+    assert_eq!(cache.get(), None, "an unsent probe must not stick");
+
+    // The session-start probe then runs and its answer is kept.
+    let probed = cache.resolve(|| CapabilityProbe {
+        capabilities: confirmed,
+        settled: true,
+    });
+    assert_eq!(probed, confirmed);
+    assert_eq!(cache.get(), Some(confirmed));
+
+    // Later calls never probe again.
+    let cached = cache.resolve(|| unreachable!("the settled result is reused"));
+    assert_eq!(cached, confirmed);
+}

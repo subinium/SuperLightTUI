@@ -240,13 +240,13 @@ fn compute_body(node: &mut LayoutNode, area: Rect, depth: usize) {
     );
     node.pos = (area.x, area.y);
     node.size = (
-        area.width.clamp(min_w, max_w),
-        area.height.clamp(min_h, max_h),
+        clamp_constrained(area.width, min_w, max_w),
+        clamp_constrained(area.height, min_h, max_h),
     );
 
     if matches!(node.kind, NodeKind::Text) && node.wrap {
         let lines = node.ensure_wrapped_for_width(node.size.0);
-        node.size.1 = lines.clamp(min_h, max_h);
+        node.size.1 = clamp_constrained(lines, min_h, max_h);
     } else if let Some(td) = node.text_data.as_deref_mut() {
         // Only text nodes carry the wrap cache. Non-text variants have
         // `text_data = None` and have nothing to invalidate here.

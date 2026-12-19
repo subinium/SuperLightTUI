@@ -117,8 +117,9 @@ pub struct Context {
     /// Original active screen for each `ScreenState` that navigated this frame.
     /// Later `screen` declarations keep rendering this origin until the next
     /// frame, preventing source and destination screens from being composed in
-    /// the same terminal buffer. Keys are per-frame `ScreenState` addresses.
-    pub(crate) screen_nav_render_origins: std::collections::HashMap<usize, String>,
+    /// the same terminal buffer. Keyed by `ScreenState::id`, like the other
+    /// per-screen maps, so an entry follows its state wherever it is stored.
+    pub(crate) screen_nav_render_origins: std::collections::HashMap<u64, String>,
     pub(crate) hovered_groups: std::collections::HashSet<std::sync::Arc<str>>,
     /// Issue #273: version keys recorded by [`Context::cached`] regions on the
     /// PREVIOUS frame, moved in from `FrameState::region_versions`. Indexed by

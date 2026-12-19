@@ -350,7 +350,7 @@ renders ratatui widgets inside SLT containers:
 
 ```toml
 [dependencies]
-superlighttui = { version = "0.26", features = ["ratatui"] }
+superlighttui = { version = "0.27", features = ["ratatui"] }
 ratatui = "0.30" # or `ratatui-widgets = "0.3"` for just the stock widgets
 ```
 

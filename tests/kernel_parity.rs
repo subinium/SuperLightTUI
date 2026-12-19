@@ -1,6 +1,7 @@
 //! Frame-kernel parity: `frame()` with a custom backend must produce the
-//! same buffers as `TestBackend` for stateful hooks and previous-frame hit
-//! testing.
+//! same buffers as `TestBackend` for previous-frame hit testing. Parity for
+//! stateful hooks across arbitrary event sequences is covered by
+//! `tests/kernel_proptest.rs`.
 
 mod support;
 
@@ -9,46 +10,10 @@ use slt::{AppState, Context, EventBuilder, TestBackend};
 
 use support::{RecordingBackend, render_with_frame_backend};
 
-fn render_counter(ui: &mut Context) {
-    let count = ui.use_state(|| 0i32);
-    if ui.key('+') {
-        *count.get_mut(ui) += 1;
-    }
-    if ui.key('-') {
-        *count.get_mut(ui) -= 1;
-    }
-    let current = *count.get(ui);
-    let doubled = ui.use_memo(&current, |value| value * 2).copied(ui);
-    ui.text(format!("count={current} doubled={doubled}"));
-}
-
 fn render_tabs(ui: &mut Context, state: &mut TabsState) {
     let _ = ui.tabs(state);
     if let Some(label) = state.selected_label() {
         ui.text(format!("active={label}"));
-    }
-}
-
-#[test]
-fn frame_backend_matches_test_backend_for_stateful_hook_frames() {
-    let mut headless = TestBackend::new(32, 4);
-    let mut backend = RecordingBackend::new(32, 4);
-    let mut app_state = AppState::new();
-
-    let frames = [
-        Vec::new(),
-        EventBuilder::new().key('+').build(),
-        EventBuilder::new().key('+').build(),
-        EventBuilder::new().key('-').build(),
-    ];
-
-    for events in frames {
-        headless.run_with_events(events.clone(), render_counter);
-        let mut render = render_counter;
-        let backend_output =
-            render_with_frame_backend(&mut backend, &mut app_state, &events, &mut render)
-                .expect("custom backend frame should render");
-        assert_eq!(headless.to_string_trimmed(), backend_output);
     }
 }
 

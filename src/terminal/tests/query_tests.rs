@@ -113,6 +113,21 @@ fn collect_reply_silence_returns_empty_at_deadline() {
     );
 }
 
+/// kitty's DA1 reply carries an empty field (`CSI ? 62 ; c`). It still counts
+/// toward the two-reply completion, so the read does not sit out its timeout.
+#[test]
+fn collect_reply_da_completes_on_kitty_style_da1() {
+    let reply = b"\x1b[?62;c\x1b[>1;4000;29c";
+    let (out, elapsed) = collect_with_feed(
+        reply,
+        Duration::ZERO,
+        Duration::from_secs(2),
+        &mut da_reply_complete(),
+    );
+    assert_eq!(out, reply);
+    assert!(elapsed < Duration::from_secs(1));
+}
+
 #[test]
 fn collect_reply_da_drains_two_replies() {
     let reply = b"\x1b[?62;4c\x1b[>1;10;0c";
@@ -366,7 +381,22 @@ fn sync_output_gate_defaults_to_emit() {
     // real terminal session), the resolution stays `Unknown`, so the gate
     // must keep emitting BSU/ESU — preserving the historic always-emit
     // behavior on headless / non-answering hosts.
-    assert!(should_emit_synchronized_update());
+    //
+    // Asserted on the pure policy function rather than the env-reading
+    // `should_emit_synchronized_update()`: that wrapper also consults
+    // TMUX / STY / ZELLIJ and the SLT_*_SYNC_OUTPUT overrides, so it reports
+    // `false` whenever `cargo test` itself runs inside a multiplexer.
+    let probe_unsupported = matches!(
+        SYNC_OUTPUT_RESOLUTION.get(),
+        Some(SyncOutputResolution::Unsupported)
+    );
+    assert!(!probe_unsupported, "no unit test resolves the probe");
+    assert!(synchronized_update_allowed(
+        None,
+        false,
+        false,
+        probe_unsupported
+    ));
 }
 
 #[cfg(feature = "crossterm")]

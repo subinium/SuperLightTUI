@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::DEFAULT_CHORD_TIMEOUT_TICKS;
+use crate::widgets::PaletteCommand;
 
 impl Context {
     /// Conditionally render content when the named screen is active.
@@ -36,11 +37,13 @@ impl Context {
     /// # });
     /// ```
     pub fn screen(&mut self, name: &str, screens: &mut ScreenState, f: impl FnOnce(&mut Context)) {
-        let screen_key = screens as *mut ScreenState as usize;
+        // The state's own id, never its address: a state that moves within
+        // the frame keeps its entries, and another state that ends up at the
+        // same address does not inherit them.
         let screen_state_id = screens.id();
         let is_active = self
             .screen_nav_render_origins
-            .get(&screen_key)
+            .get(&screen_state_id)
             .map_or_else(|| screens.current() == name, |origin| origin == name);
 
         if is_active {
@@ -258,7 +261,7 @@ impl Context {
                 // declarations wait until the next frame to render the new
                 // destination, avoiding a one-frame source/destination blend.
                 self.screen_nav_render_origins
-                    .entry(screen_key)
+                    .entry(screen_state_id)
                     .or_insert_with(|| screens.current().to_owned());
                 for nav in self.pending_screen_nav.drain(nav_scope_start..) {
                     screens.apply_nav(nav);
@@ -457,8 +460,13 @@ impl Context {
         // stay quiet while the user searches.
         self.rollback.text_entry_claim = Some(crate::runtime::TextEntryKind::MultiLine);
 
-        let filtered: Vec<usize> = state.filtered_indices_cached().to_vec();
-        let sel = state.selected().min(filtered.len().saturating_sub(1));
+        // `input` and `cursor` are public fields. A cursor left past the end
+        // of the query (the app cleared or replaced `input`) would make
+        // Backspace delete nothing until it had counted back down.
+        state.cursor = state.cursor.min(grapheme_count(&state.input));
+
+        let filtered_len = state.filtered_indices_cached().len();
+        let sel = state.selected().min(filtered_len.saturating_sub(1));
         state.set_selected(sel);
 
         let mut consumed_indices = Vec::new();
@@ -481,8 +489,8 @@ impl Context {
                     consumed_indices.push(i);
                 }
                 KeyCode::Enter => {
-                    let filtered = state.filtered_indices_cached().to_vec();
-                    if let Some(&cmd_idx) = filtered.get(state.selected()) {
+                    let selected = state.selected();
+                    if let Some(&cmd_idx) = state.filtered_indices_cached().get(selected) {
                         state.last_selected = Some(cmd_idx);
                         state.open = false;
                     }
@@ -528,7 +536,9 @@ impl Context {
         }
         self.consume_indices(consumed_indices);
 
-        let filtered: Vec<usize> = state.filtered_indices_cached().to_vec();
+        let query = (!state.input.is_empty()).then(|| state.input.clone());
+        let selected = state.selected();
+        let matches = state.filtered_view();
 
         let _ = self.modal(|ui| {
             let primary = ui.theme.primary;
@@ -546,56 +556,42 @@ impl Context {
                         .bordered(Border::Rounded)
                         .border_style(Style::new().fg(border_color))
                         .px(palette_input_padx)
-                        .col(|ui| {
-                            let display = if state.input.is_empty() {
-                                "Type to search...".to_string()
-                            } else {
-                                state.input.clone()
-                            };
-                            let style = if state.input.is_empty() {
-                                Style::new().dim().fg(ui.theme.text_dim)
-                            } else {
-                                Style::new().fg(ui.theme.text)
-                            };
-                            ui.styled(display, style);
+                        .col(|ui| match query {
+                            Some(query) => {
+                                ui.styled(query, Style::new().fg(ui.theme.text));
+                            }
+                            None => {
+                                ui.styled(
+                                    "Type to search...",
+                                    Style::new().dim().fg(ui.theme.text_dim),
+                                );
+                            }
                         });
 
-                    for (list_idx, &cmd_idx) in filtered.iter().enumerate() {
-                        let cmd = &state.commands()[cmd_idx];
-                        let is_selected = list_idx == state.selected();
-                        let style = if is_selected {
-                            Style::new().bold().fg(ui.theme.primary)
-                        } else {
-                            Style::new().fg(ui.theme.text)
-                        };
-                        let prefix = if is_selected { "▸ " } else { "  " };
-                        let shortcut_text = cmd
-                            .shortcut
-                            .as_deref()
-                            .map(|s| {
-                                let mut text = String::with_capacity(s.len() + 4);
-                                text.push_str("  (");
-                                text.push_str(s);
-                                text.push(')');
-                                text
-                            })
-                            .unwrap_or_default();
-                        let mut line = String::with_capacity(
-                            prefix.len() + cmd.label.len() + shortcut_text.len(),
-                        );
-                        line.push_str(prefix);
-                        line.push_str(&cmd.label);
-                        line.push_str(&shortcut_text);
-                        ui.styled(line, style);
-                        if is_selected && !cmd.description.is_empty() {
-                            let mut desc = String::with_capacity(4 + cmd.description.len());
-                            desc.push_str("    ");
-                            desc.push_str(&cmd.description);
-                            ui.styled(desc, Style::new().dim().fg(ui.theme.text_dim));
-                        }
+                    // The list does not scroll and is clipped at the bottom of
+                    // the screen, so at most a screenful of rows can be seen.
+                    // Laying out only those keeps a frame of a very long list
+                    // as cheap as a frame of a short one.
+                    let shown = matches.indices.len().min(ui.area_height as usize);
+                    for (list_idx, &cmd_idx) in matches.indices[..shown].iter().enumerate() {
+                        ui.command_palette_row(&matches.commands[cmd_idx], list_idx == selected);
+                    }
+                    // Two of the rows left out still shape what is visible:
+                    // the widest row sets the palette's width, and the
+                    // selected row adds its description line, which may be
+                    // wider still. They go below the screenful, clipped like
+                    // every row down there, so the palette measures exactly
+                    // as it does with the whole list laid out.
+                    if let Some(widest) = matches.widest.filter(|&position| position >= shown) {
+                        ui.command_palette_row(&matches.commands[matches.indices[widest]], false);
+                    }
+                    if selected >= shown
+                        && let Some(&cmd_idx) = matches.indices.get(selected)
+                    {
+                        ui.command_palette_row(&matches.commands[cmd_idx], true);
                     }
 
-                    if filtered.is_empty() {
+                    if matches.indices.is_empty() {
                         ui.styled(
                             "  No matching commands",
                             Style::new().dim().fg(ui.theme.text_dim),
@@ -607,6 +603,33 @@ impl Context {
         let mut response = self.response_for(interaction_id);
         response.changed = state.last_selected.is_some();
         response
+    }
+
+    /// One row of the command palette list: the command and its shortcut,
+    /// plus its description on a second line when it is the selected row.
+    fn command_palette_row(&mut self, cmd: &PaletteCommand, is_selected: bool) {
+        let style = if is_selected {
+            Style::new().bold().fg(self.theme.primary)
+        } else {
+            Style::new().fg(self.theme.text)
+        };
+        let prefix = if is_selected { "▸ " } else { "  " };
+        let shortcut_len = cmd.shortcut.as_deref().map_or(0, |s| s.len() + 4);
+        let mut line = String::with_capacity(prefix.len() + cmd.label.len() + shortcut_len);
+        line.push_str(prefix);
+        line.push_str(&cmd.label);
+        if let Some(shortcut) = cmd.shortcut.as_deref() {
+            line.push_str("  (");
+            line.push_str(shortcut);
+            line.push(')');
+        }
+        self.styled(line, style);
+        if is_selected && !cmd.description.is_empty() {
+            let mut desc = String::with_capacity(4 + cmd.description.len());
+            desc.push_str("    ");
+            desc.push_str(&cmd.description);
+            self.styled(desc, Style::new().dim().fg(self.theme.text_dim));
+        }
     }
 
     // ── key chord (cross-frame multi-key sequence) ───────────────────
@@ -672,21 +695,28 @@ impl Context {
     /// });
     /// ```
     pub fn key_chord_timeout(&mut self, seq: &str, timeout_ticks: u64) -> bool {
-        let target = parse_chord(seq);
-        if target.is_empty() {
-            return false;
+        let tick = self.tick;
+        let mut armed_at = self.chord.armed.iter().position(|armed| armed.seq == seq);
+
+        // Expire a stale prefix first, with this call's timeout, so it cannot
+        // outlive it behind the early returns below.
+        if let Some(index) = armed_at
+            && tick.saturating_sub(self.chord.armed[index].last_tick) > timeout_ticks
+        {
+            self.chord.armed.swap_remove(index);
+            armed_at = None;
         }
+
         // Modal guard parity with the (deprecated) `key_seq`: suppress chords
-        // while a modal owns input and no overlay is layered on top.
+        // while a modal owns input and no overlay is layered on top. A prefix
+        // typed before the modal opened does not survive it.
         if (self.rollback.modal_active || self.prev_modal_active)
             && self.rollback.overlay_depth == 0
         {
+            if let Some(index) = armed_at {
+                self.chord.armed.swap_remove(index);
+            }
             return false;
-        }
-
-        // Expire a stale prefix before processing this frame's keys.
-        if self.tick.saturating_sub(self.chord.last_tick) > timeout_ticks {
-            self.chord.pending.clear();
         }
 
         // Snapshot this frame's unconsumed char presses up front so the
@@ -699,10 +729,20 @@ impl Context {
                 _ => None,
             })
             .collect();
+        // Nothing typed this frame: nothing to parse, nothing to allocate.
+        if char_presses.is_empty() {
+            return false;
+        }
 
-        let tick = self.tick;
+        let target = parse_chord(seq);
+        if target.is_empty() {
+            return false;
+        }
+
+        // The prefix matched so far is always `target[..matched]`.
+        let matched = armed_at.map_or(0, |index| self.chord.armed[index].matched);
+        let mut buf: Vec<char> = target[..matched.min(target.len() - 1)].to_vec();
         let mut completed_index: Option<usize> = None;
-        let mut buf: Vec<char> = self.chord.pending.chars().collect();
 
         for (i, c) in char_presses {
             buf.push(c);
@@ -710,21 +750,39 @@ impl Context {
             // `target`, giving vi-style overlap semantics (typing `gxg` still
             // arms `gg` from the trailing `g`).
             retain_longest_prefix(&mut buf, &target);
-            self.chord.last_tick = tick;
             if buf.len() == target.len() {
                 completed_index = Some(i);
-                buf.clear();
                 break;
             }
         }
 
-        self.chord.pending = buf.into_iter().collect();
         if let Some(i) = completed_index {
+            // The chord fired: the keys that led up to it are spent, for
+            // every chord, so `ggt` does not also fire `gt`.
+            self.chord.armed.clear();
             self.consume_indices([i]);
-            true
-        } else {
-            false
+            return true;
         }
+
+        match (armed_at, buf.len()) {
+            (Some(index), 0) => {
+                self.chord.armed.swap_remove(index);
+            }
+            (Some(index), matched) => {
+                let armed = &mut self.chord.armed[index];
+                armed.matched = matched;
+                armed.last_tick = tick;
+                armed.timeout_ticks = timeout_ticks;
+            }
+            (None, 0) => {}
+            (None, matched) => self.chord.armed.push(crate::widgets::ArmedChord {
+                seq: seq.to_string(),
+                matched,
+                last_tick: tick,
+                timeout_ticks,
+            }),
+        }
+        false
     }
 }
 

@@ -1,8 +1,9 @@
 //! Media family — big bitmap text and image widgets (half-block, Kitty,
 //! Sixel and iTerm2 protocols).
 //!
-//! No persistent state type; protocol preparation caches live on the
-//! frame state and are managed by `media/prepare.rs`.
+//! No persistent state type. Prepared pixels and encoded protocol payloads
+//! are kept in process-wide caches managed by `media/prepare.rs`; see
+//! [`Context::clear_image_caches`] for releasing them.
 
 use super::*;
 
@@ -11,6 +12,8 @@ mod prepare;
 
 use font8x8::*;
 use prepare::*;
+
+pub(super) use prepare::{CacheLimits, FrameCache, FrameStamp, NO_SOURCE, lock_cache};
 
 #[cfg(test)]
 mod tests;
@@ -77,10 +80,17 @@ impl Context {
     /// with foreground (upper pixel) and background (lower pixel) colors.
     ///
     /// Create a [`HalfBlockImage`] from a file (requires `image` feature):
-    /// ```ignore
-    /// let img = image::open("photo.png").unwrap();
+    /// ```no_run
+    /// # #[cfg(feature = "image")]
+    /// # fn demo() -> Result<(), image::ImageError> {
+    /// # use slt::HalfBlockImage;
+    /// let img = image::open("photo.png")?;
     /// let half = HalfBlockImage::from_dynamic(&img, 40, 20);
+    /// # slt::TestBackend::new(40, 20).render(|ui| {
     /// ui.image(&half);
+    /// # });
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// Or from raw RGB data (no feature needed):
@@ -94,7 +104,7 @@ impl Context {
     /// ```
     pub fn image(&mut self, img: &HalfBlockImage) -> Response {
         let (w, h) = (img.width, img.height);
-        let Some(pixels) = prepare_halfblock(&img.pixels, w, h) else {
+        let Some(pixels) = prepare_halfblock(FrameStamp::of(self), &img.pixels, w, h) else {
             return Response::none();
         };
         let response = self.interaction();
@@ -150,7 +160,9 @@ impl Context {
             );
         }
 
-        let Some((content_hash, rgba_arc)) = prepare_rgba(rgba, pixel_width, pixel_height) else {
+        let stamp = FrameStamp::of(self);
+        let Some((content_hash, rgba_arc)) = prepare_rgba(stamp, rgba, pixel_width, pixel_height)
+        else {
             return self.rgba_halfblock_fallback(
                 rgba,
                 pixel_width,
@@ -227,7 +239,9 @@ impl Context {
             );
         }
 
-        let Some((content_hash, rgba_arc)) = prepare_rgba(rgba, src_width, src_height) else {
+        let stamp = FrameStamp::of(self);
+        let Some((content_hash, rgba_arc)) = prepare_rgba(stamp, rgba, src_width, src_height)
+        else {
             return self.rgba_halfblock_fallback(
                 rgba,
                 src_width,
@@ -309,7 +323,9 @@ impl Context {
             return response;
         }
 
-        let Some((_, rgba_data)) = prepare_rgba(rgba, pixel_width, pixel_height) else {
+        let stamp = FrameStamp::of(self);
+        let Some((rgba_hash, rgba_data)) = prepare_rgba(stamp, rgba, pixel_width, pixel_height)
+        else {
             let response = self.interaction();
             self.container().w(cols).h(rows).draw(|buf, rect| {
                 if rect.width == 0 || rect.height == 0 {
@@ -336,14 +352,15 @@ impl Context {
             }
             let target_width = rect.width.saturating_mul(cell_width);
             let target_height = rect.height.saturating_mul(cell_height);
-            let Some((content_hash, encoded)) = prepare_sixel(
-                &rgba_data,
-                pixel_width,
-                pixel_height,
-                256,
+            let key = PreparedSixelKey {
+                content_hash: rgba_hash,
+                width: pixel_width,
+                height: pixel_height,
+                colors: 256,
                 target_width,
                 target_height,
-            ) else {
+            };
+            let Some((content_hash, encoded)) = prepare_sixel(stamp, key, &rgba_data) else {
                 draw_rgba_fallback(buf, rect, &rgba_data, pixel_width, pixel_height, cols, rows);
                 return;
             };
@@ -397,7 +414,8 @@ impl Context {
             return self.iterm_placeholder(cols, rows, "[iterm2 unsupported]");
         }
 
-        let Some((content_hash, encoded)) = prepare_iterm(data, cols, rows, false) else {
+        let stamp = FrameStamp::of(self);
+        let Some((content_hash, encoded)) = prepare_iterm(stamp, data, cols, rows, false) else {
             return self.iterm_placeholder(cols, rows, "[iterm2 invalid]");
         };
 
@@ -470,7 +488,8 @@ impl Context {
 
         // An explicit height prevents the terminal's aspect rounding from
         // painting beyond the tracked cell footprint.
-        let Some((content_hash, encoded)) = prepare_iterm(data, cols, rows, true) else {
+        let stamp = FrameStamp::of(self);
+        let Some((content_hash, encoded)) = prepare_iterm(stamp, data, cols, rows, true) else {
             return self.iterm_placeholder(cols, rows, "[iterm2 invalid]");
         };
 
@@ -495,6 +514,32 @@ impl Context {
             });
         });
         response
+    }
+
+    /// Release every prepared image the process-wide image caches hold.
+    ///
+    /// The image widgets ([`image`](Self::image),
+    /// [`kitty_image`](Self::kitty_image), [`sixel_image`](Self::sixel_image),
+    /// [`iterm_image`](Self::iterm_image) and their `_fit` variants) keep the
+    /// pixels and encoded payloads of recently drawn images so an unchanged
+    /// frame neither copies nor re-encodes them. Entries are dropped once
+    /// newer images need the room or once an image widget runs 600 frames
+    /// after their last use, but an app that stops drawing images altogether
+    /// never triggers either, so up to 32 MiB per protocol stays resident.
+    /// Call this when an image view closes to give that memory back at once;
+    /// the next frame that draws an image prepares it again.
+    ///
+    /// It is an associated function because the caches belong to the process,
+    /// not to one frame.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// // The gallery screen was just closed.
+    /// slt::Context::clear_image_caches();
+    /// ```
+    pub fn clear_image_caches() {
+        prepare::clear_image_caches();
     }
 
     #[cfg(feature = "crossterm")]
@@ -541,7 +586,9 @@ impl Context {
         if cols == 0 || rows == 0 {
             return Response::none();
         }
-        let Some((_content_hash, rgba_data)) = prepare_rgba(rgba, pixel_width, pixel_height) else {
+        let stamp = FrameStamp::of(self);
+        let Some((_content_hash, rgba_data)) = prepare_rgba(stamp, rgba, pixel_width, pixel_height)
+        else {
             let response = self.interaction();
             self.container().w(cols).h(rows).draw(move |buf, rect| {
                 if rect.width == 0 || rect.height == 0 {

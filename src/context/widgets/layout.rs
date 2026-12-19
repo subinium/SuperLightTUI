@@ -183,10 +183,17 @@ impl Context {
 
     /// Create a named group container for shared hover/focus styling.
     ///
-    /// ```ignore
-    /// ui.group("card").border(Border::Rounded)
+    /// ```
+    /// # use slt::{Border, Color};
+    /// # slt::TestBackend::new(40, 5).render(|ui| {
+    /// let _ = ui
+    ///     .group("card")
+    ///     .border(Border::Rounded)
     ///     .group_hover_bg(Color::Indexed(238))
-    ///     .col(|ui| { ui.text("Hover anywhere"); });
+    ///     .col(|ui| {
+    ///         ui.text("Hover anywhere");
+    ///     });
+    /// # });
     /// ```
     pub fn group(&mut self, name: &str) -> ContainerBuilder<'_> {
         // Materialize the name once; subsequent uses are cheap `Arc::clone`
@@ -697,6 +704,11 @@ impl Context {
             0
         } else {
             let travel = track_height.saturating_sub(thumb_height);
+            // `ScrollState::offset` is a public field and may sit past the
+            // end until the scrollable clamps it (a jump to the bottom
+            // written as `usize::MAX`). The thumb then rests at the end of
+            // the track instead of at a row far outside it.
+            let offset = offset.min(max_offset as usize);
             ((offset as f64 / max_offset as f64) * travel as f64).round() as u32
         }
     }

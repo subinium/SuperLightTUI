@@ -31,6 +31,57 @@ pub struct SelectState {
     /// Whether the floating dropdown (and its light-dismiss backdrop) was
     /// drawn on the previous frame, so this frame's presses hit it (#459).
     pub(crate) dropdown_drawn: bool,
+    /// Matches of the last query that was filtered. An open dropdown asks
+    /// for them several times a frame (cursor clamp, hit-testing, placement,
+    /// render) and every frame it stays open; the list is only filtered and
+    /// measured again when the query or the items change.
+    filter_cache: Option<SelectFilterCache>,
+}
+
+/// The matches of one type-to-filter query; see [`SelectState::filter_view`].
+#[derive(Debug, Clone)]
+struct SelectFilterCache {
+    /// The query these matches belong to.
+    query: String,
+    /// Matching data indices in item order. `None` for the empty query,
+    /// which matches every item in order and needs no index list.
+    indices: Option<Vec<usize>>,
+    /// Display width of the widest matching item.
+    max_item_width: u32,
+}
+
+/// Borrowed view of the items matching a [`SelectState`]'s current query.
+pub(crate) struct SelectFilterView<'a> {
+    items: &'a [String],
+    indices: Option<&'a [usize]>,
+    /// Display width of the widest matching item (0 when nothing matches).
+    pub(crate) max_item_width: u32,
+}
+
+impl<'a> SelectFilterView<'a> {
+    /// Number of matching items.
+    pub(crate) fn len(&self) -> usize {
+        self.indices.map_or(self.items.len(), <[usize]>::len)
+    }
+
+    /// Whether no item matches.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Data index of the match at `position` in the filtered list.
+    pub(crate) fn get(&self, position: usize) -> Option<usize> {
+        match self.indices {
+            Some(indices) => indices.get(position).copied(),
+            None => (position < self.items.len()).then_some(position),
+        }
+    }
+
+    /// Label of the match at `position` in the filtered list.
+    pub(crate) fn label(&self, position: usize) -> Option<&'a str> {
+        let index = self.get(position)?;
+        self.items.get(index).map(String::as_str)
+    }
 }
 
 impl SelectState {
@@ -44,6 +95,7 @@ impl SelectState {
             cursor: 0,
             filter: String::new(),
             dropdown_drawn: false,
+            filter_cache: None,
         }
     }
 
@@ -65,6 +117,7 @@ impl SelectState {
     /// Replace all options and clamp selection state immediately.
     pub fn set_items(&mut self, items: Vec<impl Into<String>>) {
         self.items = items.into_iter().map(Into::into).collect();
+        self.filter_cache = None;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         self.cursor = self.cursor.min(self.items.len().saturating_sub(1));
         if self.items.is_empty() {
@@ -88,6 +141,39 @@ impl SelectState {
                     .is_some()
             })
             .collect()
+    }
+
+    /// The items matching the current query, filtered at most once per
+    /// query: repeated calls with an unchanged [`filter`](Self::filter) reuse
+    /// the previous result.
+    pub(crate) fn filter_view(&mut self) -> SelectFilterView<'_> {
+        let stale = self
+            .filter_cache
+            .as_ref()
+            .is_none_or(|cache| cache.query != self.filter);
+        if stale {
+            let indices = (!self.filter.is_empty()).then(|| self.filtered_indices());
+            let width = |item: &String| crate::width::unicode_width(item.as_str()) as u32;
+            let max_item_width = match &indices {
+                Some(indices) => indices.iter().map(|&i| width(&self.items[i])).max(),
+                None => self.items.iter().map(width).max(),
+            }
+            .unwrap_or(0);
+            self.filter_cache = Some(SelectFilterCache {
+                query: self.filter.clone(),
+                indices,
+                max_item_width,
+            });
+        }
+        let cache = self
+            .filter_cache
+            .as_ref()
+            .expect("filter cache populated above");
+        SelectFilterView {
+            items: &self.items,
+            indices: cache.indices.as_deref(),
+            max_item_width: cache.max_item_width,
+        }
     }
 
     /// Set placeholder text shown when no item can be displayed.
@@ -276,6 +362,7 @@ pub enum ButtonVariant {
 /// assert_eq!(picker.mode, PickerMode::Palette);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PickerMode {
     /// Navigate the 2D swatch grid with the arrow keys / `hjkl`.
     #[default]

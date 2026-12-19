@@ -21,6 +21,19 @@ mod tests;
 #[cfg(test)]
 mod selection_tests;
 
+/// Unit tests hold every frame of the editing widgets to the definition of
+/// `Response::changed`: the text after the frame's events differs from the
+/// text before them. The widgets answer that without keeping a copy of the
+/// text around, so this compares against one.
+#[cfg(test)]
+fn assert_net_change<T: PartialEq + ?Sized>(changed: bool, before: &T, now: &T) {
+    assert_eq!(
+        changed,
+        before != now,
+        "`changed` must be the net result of the frame's events"
+    );
+}
+
 /// Issue #465: map a cell column back to a grapheme index using the
 /// previous frame's rendered layout (`TextInputEditing::visual`).
 fn text_input_index_at(state: &TextInputState, x: u32, text_x: u32) -> usize {
@@ -201,14 +214,23 @@ impl Context {
         // by hand instead of via `begin_widget_interaction`.
         let (gained_focus, lost_focus) = self.focus_transitions(focused);
         let mut submitted = false;
-        let old_value = state.value.clone();
+        // `changed` is the net result of the frame (typing a character and
+        // deleting it again is not a change), so the value is copied before
+        // the first thing that can edit it. A frame without one, which is
+        // every idle, navigation and unfocused frame, never copies it.
+        let mut old_value: Option<String> = None;
+        #[cfg(test)]
+        let value_before = state.value.clone();
         if let Some(text) = crate::runtime::A11yBegin::take_text(a11y.as_mut()) {
             if let Some(text) = text {
+                old_value = Some(state.value.clone());
                 state.set_value(text);
             }
             submitted = true;
         }
-        state.cursor = state.cursor.min(grapheme_count(&state.value));
+        // Clamp to the value's length by counting clusters up to the cursor
+        // only, so a cursor near the start does not measure a long value.
+        state.cursor = state.value.graphemes(true).take(state.cursor).count();
         let input_padx = self.theme.spacing.xs();
         // Issue #465: the bordered box below takes the next interaction slot;
         // its previous-frame rect locates the text for mouse selection.
@@ -250,6 +272,24 @@ impl Context {
                 .enumerate()
                 .filter(|(i, _)| !self.consumed[*i])
             {
+                let can_edit = match event {
+                    Event::Paste(_) => true,
+                    Event::Key(key) => {
+                        key.kind == KeyEventKind::Press
+                            && matches!(
+                                key.code,
+                                KeyCode::Char(_)
+                                    | KeyCode::Backspace
+                                    | KeyCode::Delete
+                                    | KeyCode::Tab
+                                    | KeyCode::Enter
+                            )
+                    }
+                    _ => false,
+                };
+                if can_edit && old_value.is_none() {
+                    old_value = Some(state.value.clone());
+                }
                 if let Event::Paste(text) = event {
                     let inserted: String = text
                         .graphemes(true)
@@ -312,7 +352,10 @@ impl Context {
                             .min(matched_suggestions.len().saturating_sub(1));
                         consumed_indices.push(i);
                     }
-                    KeyCode::Esc if state.show_suggestions => {
+                    // Only while the popup is actually showing: with no
+                    // matching suggestion there is nothing to dismiss, and
+                    // Esc belongs to the app.
+                    KeyCode::Esc if suggestions_visible => {
                         state.show_suggestions = false;
                         state.suggestion_index = 0;
                         suggestions_dirty = true;
@@ -325,8 +368,9 @@ impl Context {
                             .get(state.suggestion_index)
                             .or_else(|| matched_suggestions.first())
                         {
+                            let accepted = state.normalize_value(selected.as_str());
                             state.push_undo();
-                            state.value = selected.clone();
+                            state.value = accepted;
                             state.cursor = grapheme_count(&state.value);
                             state.clear_selection();
                             state.show_suggestions = false;
@@ -435,8 +479,9 @@ impl Context {
                                 .get(state.suggestion_index)
                                 .or_else(|| matched_suggestions.first())
                             {
+                                let accepted = state.normalize_value(selected.as_str());
                                 state.push_undo();
-                                state.value = selected.clone();
+                                state.value = accepted;
                                 state.cursor = grapheme_count(&state.value);
                                 state.clear_selection();
                                 state.show_suggestions = false;
@@ -515,15 +560,20 @@ impl Context {
             // Display units are grapheme clusters: `state.cursor` is a cluster
             // index, so each rendered unit (one source cluster, or one mask
             // glyph standing in for it) advances the cursor index by one.
-            let clusters: Vec<&str> = state.value.graphemes(true).collect();
-            let display_units: Vec<&str> = if state.masked {
-                vec!["•"; clusters.len()]
-            } else {
-                clusters.clone()
+            //
+            // The units are read straight from the value: only the clusters
+            // up to the right edge of the field are visited, and nothing the
+            // size of the value is built.
+            let masked = state.masked;
+            let display_units = || {
+                state
+                    .value
+                    .graphemes(true)
+                    .map(move |cluster| if masked { "•" } else { cluster })
             };
 
-            let cursor_display_pos: usize = display_units[..state.cursor.min(display_units.len())]
-                .iter()
+            let cursor_display_pos: usize = display_units()
+                .take(state.cursor)
                 .map(|g| cluster_width(g).max(1) as usize)
                 .sum();
 
@@ -546,7 +596,7 @@ impl Context {
                 (run, offset)
             };
             let mut current_width: usize = 0;
-            for (idx, g) in display_units.iter().enumerate() {
+            for (idx, g) in display_units().enumerate() {
                 let cw = cluster_width(g).max(1) as usize;
                 if current_width + cw <= scroll_offset {
                     current_width += cw;
@@ -583,7 +633,7 @@ impl Context {
                 current_width += cw;
             }
             let end = visual.last().map_or(0, |&(_, idx)| idx + 1);
-            if focused && visible_width > 0 && state.cursor >= display_units.len() {
+            if focused && visible_width > 0 && display_units().nth(state.cursor).is_none() {
                 push(&mut runs, "", false);
                 cursor = Some(caret(&runs));
                 push(&mut runs, "▎", false);
@@ -620,7 +670,10 @@ impl Context {
                 ui.text_runs_with_cursor(&runs, input_style, selected_style, cursor, masked);
             });
         response.focused = focused;
-        response.changed = state.value != old_value;
+        response.changed = old_value.is_some_and(|old| state.value != old);
+        // Catches an edit that is not preceded by the copy above.
+        #[cfg(test)]
+        assert_net_change(response.changed, &value_before, &state.value);
         response.gained_focus = gained_focus;
         response.lost_focus = lost_focus;
         response.submitted = submitted;

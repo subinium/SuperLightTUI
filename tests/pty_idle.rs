@@ -6,15 +6,43 @@
 //! keys, resizes and async messages, and still shows a delayed tooltip with
 //! no further input. The `#[ignore]`d `idle_cpu_report` records the idle CPU,
 //! output bytes and frame counts quoted in docs/internals/performance.md.
+//!
+//! "Nothing rendered" and "kept ticking" are asserted on frame counts and on
+//! the bytes between two markers the child prints, never on how many frames
+//! fit into a wall-clock window: a slow or busy host stretches every window.
+//! The assertions that still read a clock are latency bounds (key, resize and
+//! message wake-up) and the lower bound on the tooltip delay.
 
 #![cfg(all(unix, feature = "crossterm"))]
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use slt::{Border, Context, MouseMode, RunConfig, SpinnerState, Tween};
 
 const CHILD: &str = "idle_pty_child";
+
+/// Printed at the start of the second frame: the first paint is behind it.
+const SETTLED: &str = "SLT_IDLE_SETTLED";
+/// Printed by the frame that ends the run, before that frame is flushed.
+const WAKE: &str = "SLT_IDLE_WAKE";
+/// What `marker` writes around a name.
+const MARKER_PREFIX: &str = "\x1b]777;";
+const MARKER_SUFFIX: &str = "\x07";
+/// A frame whose diff is empty still brackets it: BSU (`CSI ? 2026 h`) plus
+/// ESU (`CSI ? 2026 l`), eight bytes each.
+const EMPTY_FRAME_BYTES: u64 = 16;
+/// Ends a child whose loop stopped ticking, so the test fails on its own
+/// assertion instead of on the driver timeout.
+const WATCHDOG: Duration = Duration::from_secs(10);
+
+/// Write an OSC the driver finds by byte offset. What the terminal received
+/// between two markers is then known without comparing clocks.
+fn marker(name: &str) {
+    print!("{MARKER_PREFIX}{name}{MARKER_SUFFIX}");
+    std::io::stdout().flush().unwrap();
+}
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -60,6 +88,9 @@ fn idle_pty_child() {
     let skip = env_u64("SLT_IDLE_SKIP", 1) == 1;
     let tick = Duration::from_millis(env_u64("SLT_IDLE_TICK_MS", 16));
     let quit_after = Duration::from_millis(env_u64("SLT_IDLE_QUIT_MS", 2000));
+    // Quit after this many frames instead of waiting for the timer (0 = off).
+    let quit_frames = env_u64("SLT_IDLE_QUIT_FRAMES", 0) as usize;
+    let frame_budget_spent = |frames: &[f64]| quit_frames > 0 && frames.len() >= quit_frames;
     let config = RunConfig::default()
         .idle_redraw(!skip)
         .tick_rate(tick)
@@ -68,12 +99,16 @@ fn idle_pty_child() {
     let mut frames: Vec<f64> = Vec::new();
     let mut extra = json!({});
     match case.as_str() {
-        // Static content; quits on `q` or when the scheduler timer fires.
+        // Static content; quits on `q`, after the frame budget, or when the
+        // scheduler timer fires.
         "static" | "keys" => {
             let mut keys: Vec<f64> = Vec::new();
             let mut sizes: Vec<(u32, u32)> = Vec::new();
             slt::run_with(config, |ui| {
                 frames.push(ms(start));
+                if frames.len() == 2 {
+                    marker(SETTLED);
+                }
                 if ui.key('a') {
                     keys.push(ms(start));
                 }
@@ -81,19 +116,26 @@ fn idle_pty_child() {
                     sizes.push((ui.width(), ui.height()));
                 }
                 dashboard(ui);
-                if ui.key('q') || ui.schedule("quit", quit_after) {
+                if ui.key('q') || frame_budget_spent(&frames) || ui.schedule("quit", quit_after) {
+                    marker(WAKE);
                     ui.quit();
                 }
             })
             .unwrap();
             extra = json!({"keys": keys, "sizes": sizes});
         }
-        // A spinner and a 60-tick tween keep the loop ticking on their own.
+        // A 60-tick tween, then a spinner on its own for `SPINNER_FRAMES`
+        // more frames, each has to keep the loop ticking with no input. Both
+        // phases end on a frame count; the quit timer only starts once the
+        // spinner is gone, so the quiet phase after it has a known length
+        // however long the animation took.
         "animation" => {
+            const SPINNER_FRAMES: u64 = 30;
             let spinner = SpinnerState::dots();
             let mut tween = Tween::new(0.0, 100.0, 60);
             let mut tween_done_tick = None;
-            let mut spinning = true;
+            let mut quiet_from = None;
+            let mut timed_out = false;
             slt::run_with(config, |ui| {
                 frames.push(ms(start));
                 let value = tween.value(ui.tick());
@@ -101,30 +143,44 @@ fn idle_pty_child() {
                 if tween.is_done() && tween_done_tick.is_none() {
                     tween_done_tick = Some(ui.tick());
                 }
-                if spinning {
+                if tween_done_tick.is_none_or(|done| ui.tick() < done + SPINNER_FRAMES) {
                     ui.spinner(&spinner);
+                } else {
+                    quiet_from.get_or_insert(frames.len());
+                    if ui.schedule("quit", quit_after) {
+                        ui.quit();
+                    }
                 }
-                if ui.schedule("stop-spinner", Duration::from_millis(1500)) {
-                    spinning = false;
-                }
-                if ui.schedule("quit", quit_after) {
+                if ui.schedule("watchdog", WATCHDOG) {
+                    timed_out = true;
                     ui.quit();
                 }
             })
             .unwrap();
-            extra = json!({"tween_done_tick": tween_done_tick});
+            extra = json!({
+                "tween_done_tick": tween_done_tick,
+                "quiet_frames": quiet_from.map(|from| frames.len() - from),
+                "timed_out": timed_out,
+            });
         }
-        // The app itself asks for every frame.
+        // The app itself asks for every frame. The content never changes, so
+        // `request_frame` is the only thing that can keep the loop going.
         "request" => {
+            let mut timed_out = false;
             slt::run_with(config, |ui| {
                 frames.push(ms(start));
-                ui.text(format!("frame {}", ui.tick()));
+                ui.text("requesting frames");
                 ui.request_frame();
+                if frame_budget_spent(&frames) {
+                    ui.quit();
+                }
                 if ui.schedule("quit", quit_after) {
+                    timed_out = true;
                     ui.quit();
                 }
             })
             .unwrap();
+            extra = json!({"timed_out": timed_out});
         }
         // Hovering a button shows its tooltip after the delay, with no input.
         "tooltip" => {
@@ -136,6 +192,7 @@ fn idle_pty_child() {
                 let _ = ui.button("HOVERME");
                 ui.tooltip("TIPTEXT");
                 if ui.schedule("quit", quit_after) {
+                    marker(WAKE);
                     ui.quit();
                 }
             })
@@ -154,7 +211,15 @@ fn idle_pty_child() {
 }
 
 /// `SLT_IDLE_MESSAGES` (default 20) messages, one every 50 ms from 0.5 s;
-/// each records its delivery latency.
+/// each records its delivery latency. The run ends once every message has
+/// arrived, or at `quit_after` (with no messages, or as a watchdog).
+///
+/// The sender's 50 ms pauses are runtime timers. Up to 0.26 the render loop
+/// woke the runtime's thread every few milliseconds, which kept them on time;
+/// without that, a host that coalesces timers (GitHub's macOS runners) runs
+/// them late, so the run must not end at a fixed time that the last message
+/// has to beat. What is asserted is the delivery latency, which starts at the
+/// send.
 #[cfg(feature = "async")]
 fn async_case(
     config: RunConfig,
@@ -167,31 +232,48 @@ fn async_case(
         .enable_all()
         .build()
         .unwrap();
+    let expected = env_u64("SLT_IDLE_MESSAGES", 20) as usize;
     let latencies = Arc::new(Mutex::new(Vec::<f64>::new()));
     let frame_times = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut frames_before_messages = 0;
+    // When each message was sent, in ms since start: shows a late sender.
+    let mut sent_at = Vec::new();
     runtime.block_on(async {
         let (seen, times) = (Arc::clone(&latencies), Arc::clone(&frame_times));
+        let timer_fired = Arc::clone(&timed_out);
         let run = slt::run_async_with::<Instant>(config, move |ui, messages| {
             times.lock().unwrap().push(ms(start));
+            let mut seen = seen.lock().unwrap();
             for sent in messages.drain(..) {
-                seen.lock()
-                    .unwrap()
-                    .push(sent.elapsed().as_secs_f64() * 1000.0);
+                seen.push(sent.elapsed().as_secs_f64() * 1000.0);
             }
+            let all_arrived = expected > 0 && seen.len() >= expected;
+            drop(seen);
             dashboard(ui);
+            if all_arrived {
+                ui.quit();
+            }
             if ui.schedule("quit", quit_after) {
+                timer_fired.store(true, std::sync::atomic::Ordering::Relaxed);
                 ui.quit();
             }
         })
         .unwrap();
         let sender = run.sender();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        for _ in 0..env_u64("SLT_IDLE_MESSAGES", 20) {
-            sender.send(Instant::now()).await.unwrap();
+        frames_before_messages = frame_times.lock().unwrap().len();
+        for _ in 0..expected {
+            sent_at.push(ms(start));
+            // A closed loop (the watchdog fired) leaves `count` short, which
+            // the test reports with `sent_at`.
+            if sender.send(Instant::now()).await.is_err() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // The quit timer ends the loop; dropping the last sender first would
-        // end it early through the disconnect path.
+        // The last message or the quit timer ends the loop; dropping the
+        // last sender first would end it early through the disconnect path.
         let joined = run.join().await;
         drop(sender);
         joined.unwrap();
@@ -207,6 +289,9 @@ fn async_case(
             .unwrap_or(0.0)
     };
     json!({
+        "frames_before_messages": frames_before_messages,
+        "timed_out": timed_out.load(std::sync::atomic::Ordering::Relaxed),
+        "sent_at_ms": sent_at,
         "count": sorted.len(),
         "p50_ms": pick(0.5),
         "p95_ms": pick(0.95),
@@ -232,11 +317,18 @@ impl Run {
             .collect()
     }
 
-    fn frames_between(&self, from_ms: f64, to_ms: f64) -> usize {
-        self.frames()
-            .iter()
-            .filter(|t| **t >= from_ms && **t < to_ms)
-            .count()
+    /// Byte offset of the first occurrence of a watched string in the output.
+    fn offset(&self, watch: &str) -> u64 {
+        self.report["offsets"][watch]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{watch} never reached the terminal: {}", self.report))
+    }
+
+    /// Bytes the terminal received after the `from` marker and before `to`.
+    fn bytes_between_markers(&self, from: &str, to: &str) -> u64 {
+        let after_from = self.offset(from) + (from.len() + MARKER_SUFFIX.len()) as u64;
+        let before_to = self.offset(to) - MARKER_PREFIX.len() as u64;
+        before_to - after_from
     }
 
     /// Output bytes the terminal received between two driver times (seconds).
@@ -307,48 +399,48 @@ fn idle_skip_renders_nothing_while_idle() {
         (80, 24),
         &[("SLT_IDLE_QUIT_MS", "2500")],
         json!([]),
-        &[],
+        &[SETTLED, WAKE],
     );
-    // Startup frame plus one follow-up, then nothing until the quit timer.
-    let early = run.frames_between(0.0, 300.0);
+    // The startup frame, its follow-up, and the frame the quit timer wakes
+    // (the run ending at all proves that wake: nothing else can end it). A
+    // loop that redrew on every 16 ms tick would render about 150 frames in
+    // those 2.5 s, so the count does not depend on how fast the host is.
+    let frames = run.frames();
     assert!(
-        (1..=3).contains(&early),
-        "startup frames: {:?}",
-        run.frames()
+        (2..=4).contains(&frames.len()),
+        "idle frames rendered: {frames:?}"
     );
-    assert_eq!(
-        run.frames_between(300.0, 2400.0),
-        0,
-        "idle frames rendered: {:?}",
-        run.frames()
-    );
-    // The quit timer itself wakes the loop.
+    // Everything the terminal received from the first paint to the wake-up:
+    // at most the empty diff of each frame in between, and nothing else.
+    let idle_bytes = run.bytes_between_markers(SETTLED, WAKE);
     assert!(
-        run.frames_between(2400.0, 3000.0) >= 1,
-        "{:?}",
-        run.frames()
-    );
-    let start = run.report["chunks"][0][0].as_f64().unwrap();
-    assert_eq!(
-        run.bytes_between(start + 0.4, start + 2.3),
-        0,
-        "idle output: {}",
+        idle_bytes <= EMPTY_FRAME_BYTES * (frames.len() as u64 - 2),
+        "{idle_bytes} bytes written while idle: {}",
         run.report
     );
 }
 
 #[test]
 fn default_config_still_redraws_every_tick() {
+    // The run ends after 60 frames of unchanged content, about one second at
+    // the 16 ms tick. The timer is the failure bound: an idle-skipping loop
+    // would sit at three frames until it fires.
     let run = drive(
         "static",
         (80, 24),
-        &[("SLT_IDLE_SKIP", "0"), ("SLT_IDLE_QUIT_MS", "1000")],
+        &[
+            ("SLT_IDLE_SKIP", "0"),
+            ("SLT_IDLE_QUIT_FRAMES", "60"),
+            ("SLT_IDLE_QUIT_MS", "4000"),
+        ],
         json!([]),
         &[],
     );
-    // 16 ms tick, 60 fps cap: roughly 60 frames in one second.
-    let frames = run.frames_between(0.0, 1000.0);
-    assert!(frames >= 40, "default cadence regressed: {frames} frames");
+    let frames = run.frames().len();
+    assert!(
+        frames >= 60,
+        "default config stopped redrawing: {frames} frames in 4 s"
+    );
 }
 
 #[test]
@@ -356,31 +448,43 @@ fn idle_skip_keeps_animations_and_requests_ticking() {
     let run = drive(
         "animation",
         (80, 24),
-        &[("SLT_IDLE_QUIT_MS", "2500")],
+        &[("SLT_IDLE_QUIT_MS", "700")],
         json!([]),
         &[],
     );
-    // Spinner (until 1.5 s) and tween keep the tick-rate cadence.
-    let animating = run.frames_between(100.0, 1400.0);
-    assert!(animating >= 50, "animation stalled: {animating} frames");
-    let done = run.result()["extra"]["tween_done_tick"].as_u64();
+    let extra = &run.result()["extra"];
+    // The tween needs 60 frames nothing but itself asked for, and the spinner
+    // 30 more after it. A loop that stalled in either phase never reaches the
+    // quiet phase and is ended by the watchdog instead.
+    assert_eq!(extra["timed_out"], false, "animation stalled: {extra}");
     assert!(
-        done.is_some_and(|tick| tick >= 60),
-        "tween: {}",
-        run.result()
+        extra["tween_done_tick"]
+            .as_u64()
+            .is_some_and(|tick| tick >= 60),
+        "tween: {extra}"
     );
-    // Spinner stopped, tween finished: the loop goes quiet.
-    assert_eq!(run.frames_between(1700.0, 2400.0), 0, "{:?}", run.frames());
+    // Spinner gone, tween finished: the loop goes quiet for the 700 ms until
+    // the quit timer. Still ticking, it would render about 40 more frames
+    // instead of the spinner's follow-up and the timer's frame.
+    let quiet = extra["quiet_frames"].as_u64();
+    assert!(
+        quiet.is_some_and(|frames| frames <= 3),
+        "loop kept rendering after the animation: {extra}"
+    );
 
+    // 60 frames of unchanged content, each one asked for by the frame before.
     let run = drive(
         "request",
         (80, 24),
-        &[("SLT_IDLE_QUIT_MS", "1000")],
+        &[("SLT_IDLE_QUIT_FRAMES", "60"), ("SLT_IDLE_QUIT_MS", "4000")],
         json!([]),
         &[],
     );
-    let frames = run.frames_between(0.0, 1000.0);
-    assert!(frames >= 40, "request_frame cadence: {frames} frames");
+    let frames = run.frames().len();
+    assert!(
+        run.result()["extra"]["timed_out"] == false && frames >= 60,
+        "request_frame stopped ticking: {frames} frames in 4 s"
+    );
 }
 
 #[test]
@@ -425,7 +529,7 @@ fn idle_skip_shows_tooltip_after_delay_without_input() {
         (60, 12),
         &[("SLT_IDLE_QUIT_MS", "1600")],
         json!([{"at": 0.5, "write": "\u{1b}[<35;3;1M"}]),
-        &["TIPTEXT"],
+        &["TIPTEXT", WAKE],
     );
     let hovered = run.action_time(0);
     let shown = run.report["seen"]["TIPTEXT"]
@@ -433,8 +537,16 @@ fn idle_skip_shows_tooltip_after_delay_without_input() {
         .unwrap_or_else(|| panic!("tooltip never shown: {}", run.report));
     let after = shown - hovered;
     eprintln!("tooltip shown {after:.3}s after hover (delay 0.300s)");
+    // A lower bound cannot be missed by a slow host: delays only add to it.
     assert!(after >= 0.28, "tooltip ignored the delay: {after:.3}s");
-    assert!(after < 0.45, "tooltip late: {after:.3}s");
+    // The tooltip must come from a frame the delay itself woke, not ride on
+    // the frame the quit timer wakes 1.6 s in: it reaches the terminal before
+    // that frame starts.
+    assert!(
+        run.offset("TIPTEXT") < run.offset(WAKE),
+        "tooltip waited for the next unrelated frame ({after:.3}s after hover): {}",
+        run.report
+    );
 }
 
 #[cfg(feature = "async")]
@@ -445,7 +557,11 @@ fn idle_skip_delivers_async_messages_promptly() {
         let run = drive(
             "async",
             (80, 24),
-            &[("SLT_IDLE_SKIP", skip), ("SLT_IDLE_QUIT_MS", "1800")],
+            // The run ends at the last message; the timer is a watchdog.
+            &[
+                ("SLT_IDLE_SKIP", skip),
+                ("SLT_IDLE_QUIT_MS", &WATCHDOG.as_millis().to_string()),
+            ],
             json!([]),
             &[],
         );
@@ -458,8 +574,14 @@ fn idle_skip_delivers_async_messages_promptly() {
         );
         p95.push(value);
         if skip == "1" {
-            // Message frames only: no 60 Hz cadence before the first message.
-            assert!(run.frames_between(100.0, 450.0) == 0, "{:?}", run.frames());
+            // Message frames only: by the first message, half a second in,
+            // at most the startup frame and its follow-up have been rendered
+            // (a 60 Hz cadence would be at about 30).
+            let before = extra["frames_before_messages"].as_u64();
+            assert!(
+                before.is_some_and(|frames| frames <= 3),
+                "frames before the first message: {extra}"
+            );
         }
     }
     assert!(p95[1] < 20.0, "skip-mode message p95 {:.2} ms", p95[1]);

@@ -56,24 +56,29 @@ pub(crate) fn render_chart(config: &ChartConfig) -> Vec<ChartRow> {
         config.y_axis.bounds,
     );
 
-    let y_label_chars: Vec<char> = if config.y_axis_visible {
+    // The vertical y-axis title: one grapheme cluster per row. Splitting by
+    // `char` put combining marks on rows of their own, and a fixed two-cell
+    // column pushed the axis one cell right on every row holding a wide
+    // (CJK) character.
+    let y_label_graphemes: Vec<&str> = if config.y_axis_visible {
         config
             .y_axis
             .title
             .as_deref()
-            .and_then(|t| {
-                let chars: Vec<char> = t.chars().collect();
-                if chars.len() <= plot_height {
-                    Some(chars)
-                } else {
-                    None
-                }
+            .map(|title| {
+                crate::width::UnicodeSegmentation::graphemes(title, true).collect::<Vec<&str>>()
             })
+            .filter(|graphemes| graphemes.len() <= plot_height)
             .unwrap_or_default()
     } else {
         Vec::new()
     };
-    let y_label_col_width = if y_label_chars.is_empty() { 0 } else { 2 };
+    // Widest grapheme plus one cell of separation; every row is padded to it.
+    let y_label_col_width = y_label_graphemes
+        .iter()
+        .map(|grapheme| crate::width::unicode_width(grapheme))
+        .max()
+        .map_or(0, |widest| widest.max(1) + 1);
 
     let legend_items = build_legend_items(&config.datasets);
     let legend_on_right = matches!(
@@ -114,27 +119,33 @@ pub(crate) fn render_chart(config: &ChartConfig) -> Vec<ChartRow> {
     let y_min = y_ticks.values.first().copied().unwrap_or(y_min).min(y_min);
     let y_max = y_ticks.values.last().copied().unwrap_or(y_max).max(y_max);
 
-    let use_manual_y_labels = config.y_axis.ticks.is_some() && config.y_axis.labels.is_some();
-    let y_tick_labels: Vec<String> = if use_manual_y_labels {
-        config
-            .y_axis
-            .labels
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .take(y_ticks.values.len())
-            .cloned()
-            .collect()
-    } else {
-        y_ticks
-            .values
-            .iter()
-            .map(|v| format_number(*v, y_ticks.step))
-            .collect()
-    };
-    let y_tick_width = y_tick_labels
+    // Manual labels pair with manual ticks. When the manual tick list had no
+    // usable value the ticks above are automatic, and the caller's labels do
+    // not describe them.
+    let manual_y_ticks_used = config
+        .y_axis
+        .ticks
+        .as_deref()
+        .is_some_and(|ticks| ticks.iter().any(|value| value.is_finite()));
+    let use_manual_y_labels = manual_y_ticks_used && config.y_axis.labels.is_some();
+    // One label per tick row, built once: the label column is measured from
+    // exactly the strings that get drawn. Measuring a second, separately
+    // formatted label set let the two disagree and the axis drift.
+    let y_tick_rows = build_y_tick_row_map(
+        &y_ticks.values,
+        if use_manual_y_labels {
+            config.y_axis.labels.as_deref()
+        } else {
+            None
+        },
+        y_ticks.step,
+        y_min,
+        y_max,
+        plot_height,
+    );
+    let y_tick_width = y_tick_rows
         .iter()
-        .map(|s| crate::width::unicode_width(s.as_str()))
+        .map(|(_, label)| crate::width::unicode_width(label.as_str()))
         .max()
         .unwrap_or(1);
     let y_axis_width = if config.y_axis_visible {
@@ -271,17 +282,6 @@ pub(crate) fn render_chart(config: &ChartConfig) -> Vec<ChartRow> {
         }
     }
 
-    let y_tick_rows = build_y_tick_row_map(
-        &y_ticks.values,
-        if use_manual_y_labels {
-            config.y_axis.labels.as_deref()
-        } else {
-            None
-        },
-        y_min,
-        y_max,
-        plot_height,
-    );
     let x_tick_cols = build_x_tick_col_map(
         &x_ticks.values,
         config.x_axis.labels.as_deref(),
@@ -306,10 +306,10 @@ pub(crate) fn render_chart(config: &ChartConfig) -> Vec<ChartRow> {
         });
     }
 
-    let y_label_start = if y_label_chars.is_empty() {
+    let y_label_start = if y_label_graphemes.is_empty() {
         0
     } else {
-        plot_height.saturating_sub(y_label_chars.len()) / 2
+        plot_height.saturating_sub(y_label_graphemes.len()) / 2
     };
     let y_title_style = config.y_axis.title_style.unwrap_or(axis_style);
 
@@ -323,10 +323,15 @@ pub(crate) fn render_chart(config: &ChartConfig) -> Vec<ChartRow> {
         if config.y_axis_visible {
             if y_label_col_width > 0 {
                 let label_idx = row.wrapping_sub(y_label_start);
-                if label_idx < y_label_chars.len() {
-                    segments.push((format!("{} ", y_label_chars[label_idx]), y_title_style));
+                if let Some(grapheme) = y_label_graphemes.get(label_idx) {
+                    let pad =
+                        y_label_col_width.saturating_sub(crate::width::unicode_width(grapheme));
+                    let mut cell = String::with_capacity(grapheme.len() + pad);
+                    cell.push_str(grapheme);
+                    cell.extend(std::iter::repeat_n(' ', pad));
+                    segments.push((cell, y_title_style));
                 } else {
-                    segments.push(("  ".to_string(), Style::new()));
+                    segments.push((" ".repeat(y_label_col_width), Style::new()));
                 }
             }
 

@@ -62,6 +62,10 @@ impl Context {
             self.consume_indices(consumed_indices);
         }
 
+        // One gap value for both hit-testing and rendering: the density
+        // presets change `spacing.xs()`, and a hard-coded 1 here made clicks
+        // land one tab to the left under `Theme::spacious()`.
+        let tabs_gap = self.theme.spacing.xs();
         if let Some((rect, clicks)) = self.left_clicks_for_interaction(interaction_id) {
             let mut consumed = Vec::new();
             for (i, mouse) in clicks {
@@ -74,13 +78,12 @@ impl Context {
                         consumed.push(i);
                         break;
                     }
-                    x_offset += tab_width + 1;
+                    x_offset += tab_width + tabs_gap;
                 }
             }
             self.consume_indices(consumed);
         }
 
-        let tabs_gap = self.theme.spacing.xs();
         self.commands
             .push(Command::BeginContainer(BeginContainerArgs {
                 direction: Direction::Row,
@@ -335,7 +338,7 @@ impl Context {
         }
         // Keep the cursor within the filtered subset before rendering.
         if state.open {
-            let flen = state.filtered_indices().len();
+            let flen = state.filter_view().len();
             let cur = state.cursor();
             if flen == 0 {
                 state.set_cursor(0);
@@ -394,11 +397,14 @@ impl Context {
                 }
                 let query_rows = u32::from(!state.filter.is_empty());
                 let row_start = dropdown.y + 1 + query_rows;
-                if button != MouseButton::Left || y < row_start {
+                // The bottom border is not a row: when the list is longer
+                // than the panel, the item it hides must not be picked.
+                let row_end = dropdown.bottom().saturating_sub(1);
+                if button != MouseButton::Left || y < row_start || y >= row_end {
                     continue;
                 }
                 let row = (y - row_start) as usize;
-                if let Some(&data_index) = state.filtered_indices().get(row) {
+                if let Some(data_index) = state.filter_view().get(row) {
                     state.selected = data_index;
                     state.set_cursor(row);
                     state.open = false;
@@ -429,14 +435,16 @@ impl Context {
         for (i, key) in self.available_key_presses() {
             if state.open {
                 // Cursor indexes into the filtered subset (not `items`); arrow
-                // keys navigate, printable keys type into the filter.
-                let filtered_len = state.filtered_indices().len();
+                // keys navigate, printable keys type into the filter. The
+                // matches are looked up only by the keys that need them, so
+                // a burst of typed characters filters the list once.
                 match key.code {
                     KeyCode::Up => {
                         state.set_cursor(state.cursor().saturating_sub(1));
                         consumed_indices.push(i);
                     }
                     KeyCode::Down => {
+                        let filtered_len = state.filter_view().len();
                         if filtered_len > 0 {
                             let next = (state.cursor() + 1).min(filtered_len - 1);
                             state.set_cursor(next);
@@ -444,7 +452,8 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Enter => {
-                        if let Some(&real) = state.filtered_indices().get(state.cursor()) {
+                        let cursor = state.cursor();
+                        if let Some(real) = state.filter_view().get(cursor) {
                             state.selected = real;
                         }
                         state.open = false;
@@ -521,8 +530,7 @@ impl Context {
         let display_text = state
             .items()
             .get(state.selected)
-            .cloned()
-            .unwrap_or_else(|| state.placeholder.clone());
+            .map_or(state.placeholder.as_str(), String::as_str);
         let arrow = if state.open { "▲" } else { "▼" };
 
         self.commands
@@ -544,7 +552,7 @@ impl Context {
                 group_name: None,
             }));
 
-        self.render_select_trigger(&display_text, arrow, border_color, colors);
+        self.render_select_trigger(display_text, arrow, border_color, colors);
 
         // The dropdown hangs off last frame's trigger rect; on the very first
         // frame there is none yet, so it appears from the next frame on.
@@ -607,24 +615,23 @@ impl Context {
     /// last frame floats (#459): below the trigger (flipping above at the
     /// bottom edge), at least as wide as the trigger, one row per filtered
     /// item plus the query row and the border.
-    pub(crate) fn select_dropdown_rect(&self, state: &SelectState, trigger: Rect) -> Rect {
-        let filtered = state.filtered_indices();
+    pub(crate) fn select_dropdown_rect(&self, state: &mut SelectState, trigger: Rect) -> Rect {
+        let query_width = (!state.filter.is_empty())
+            .then(|| crate::width::unicode_width(state.filter.as_str()) as u32);
+        let matches = state.filter_view();
         let mut inner_width = trigger.width.saturating_sub(2);
         let mut rows = 0u32;
-        if !state.filter.is_empty() {
-            inner_width =
-                inner_width.max(1 + crate::width::unicode_width(state.filter.as_str()) as u32);
+        if let Some(query_width) = query_width {
+            inner_width = inner_width.max(1 + query_width);
             rows += 1;
         }
-        if filtered.is_empty() {
+        if matches.is_empty() {
             inner_width = inner_width.max(crate::width::unicode_width(NO_MATCHES) as u32);
             rows += 1;
+        } else {
+            inner_width = inner_width.max(matches.max_item_width.saturating_add(2));
         }
-        for &index in &filtered {
-            let width = crate::width::unicode_width(state.items()[index].as_str()) as u32 + 2;
-            inner_width = inner_width.max(width);
-        }
-        rows += filtered.len() as u32;
+        rows = rows.saturating_add(u32::try_from(matches.len()).unwrap_or(u32::MAX));
         super::overlay::place_popover(
             trigger,
             (inner_width.saturating_add(2), rows.saturating_add(2)),
@@ -636,7 +643,7 @@ impl Context {
 
     fn render_select_dropdown(
         &mut self,
-        state: &SelectState,
+        state: &mut SelectState,
         colors: &WidgetColors,
         interaction_id: usize,
     ) {
@@ -646,25 +653,34 @@ impl Context {
             .copied()
             .unwrap_or_default();
         let rect = self.select_dropdown_rect(state, trigger);
-        let filtered = state.filtered_indices();
         let dim = self.theme.text_dim;
         let accent = colors.accent.unwrap_or(self.theme.primary);
         let text = colors.fg.unwrap_or(self.theme.surface_text);
         let cursor = state.cursor();
+        // Show the active query so typing has visible feedback.
+        let query = (!state.filter.is_empty()).then(|| {
+            let mut q = String::with_capacity(state.filter.len() + 1);
+            q.push('/');
+            q.push_str(&state.filter);
+            q
+        });
+        let matches = state.filter_view();
+        // The panel is `rect.height` rows tall and clips its content, so no
+        // row past that can be seen. Leaving those out keeps a frame of a
+        // very long list as cheap as a frame of a short one.
+        let emitted = matches.len().min(rect.height as usize);
         let _ = self.floating_panel(rect, true, |ui| {
-            // Show the active query so typing has visible feedback.
-            if !state.filter.is_empty() {
-                let mut q = String::with_capacity(state.filter.len() + 1);
-                q.push('/');
-                q.push_str(&state.filter);
-                ui.styled(q, Style::new().fg(dim).italic());
+            if let Some(query) = query {
+                ui.styled(query, Style::new().fg(dim).italic());
             }
-            if filtered.is_empty() {
+            if matches.is_empty() {
                 ui.styled(NO_MATCHES, Style::new().fg(dim).dim());
                 return;
             }
-            for (pos, &idx) in filtered.iter().enumerate() {
-                let item = &state.items()[idx];
+            for pos in 0..emitted {
+                let Some(item) = matches.label(pos) else {
+                    break;
+                };
                 let is_cursor = pos == cursor;
                 let style = if is_cursor {
                     Style::new().bold().fg(accent)
@@ -805,11 +821,14 @@ impl Context {
         state.cursor = state.cursor.min(state.len().saturating_sub(1));
         let focused = self.register_focusable();
         let mut a11y = self.a11y_begin(focused);
-        let old_selected = state.selected.clone();
+        // Rows whose membership differs from the start of this call. Toggling
+        // a row twice restores it, so the selection changed exactly when this
+        // ends up non-empty, without copying the whole set to compare it.
+        let mut flipped: Vec<usize> = Vec::new();
         if let Some(index) = A11yBegin::take_toggle(a11y.as_mut())
             && index < state.len()
         {
-            state.toggle(index);
+            multi_select_toggle(state, &mut flipped, index);
             state.cursor = index;
         }
 
@@ -823,7 +842,8 @@ impl Context {
                         consumed_indices.push(i);
                     }
                     KeyCode::Char(' ') | KeyCode::Enter => {
-                        state.toggle(state.cursor);
+                        let cursor = state.cursor;
+                        multi_select_toggle(state, &mut flipped, cursor);
                         consumed_indices.push(i);
                     }
                     _ => {}
@@ -839,7 +859,7 @@ impl Context {
             for (i, mouse) in clicks {
                 let clicked_idx = (mouse.y - rect.y) as usize;
                 if clicked_idx < state.len() {
-                    state.toggle(clicked_idx);
+                    multi_select_toggle(state, &mut flipped, clicked_idx);
                     state.cursor = clicked_idx;
                     consumed.push(i);
                 }
@@ -893,7 +913,7 @@ impl Context {
             selected.sort_unstable();
             self.a11y_end_choice(begin, A11yRole::MultiSelect, state.items(), selected, "");
         }
-        response.changed = state.selected != old_selected;
+        response.changed = !flipped.is_empty();
         response
     }
 
@@ -958,7 +978,10 @@ impl Context {
         if state.colors.is_empty() {
             return Response::none();
         }
-        let columns = state.columns.max(1);
+        // `columns` is a public field. More columns than swatches is one row
+        // either way, and capping it keeps the index arithmetic below
+        // (`selected + columns`, `row * columns`) from overflowing.
+        let columns = state.columns.clamp(1, state.colors.len());
         state.selected = state.selected.min(state.colors.len() - 1);
 
         let focused = self.register_focusable();
@@ -983,6 +1006,12 @@ impl Context {
             return;
         }
         let len = state.colors.len();
+        // `hex_input` is a public field: a cursor left past the end of the
+        // text would make Backspace delete nothing.
+        state.hex_input.cursor = state
+            .hex_input
+            .cursor
+            .min(state.hex_input.value.chars().count());
         let mut consumed_indices = Vec::new();
         for (i, key) in self.available_key_presses() {
             match state.mode {
@@ -1028,7 +1057,10 @@ impl Context {
                     KeyCode::Enter => {
                         consumed_indices.push(i);
                     }
-                    KeyCode::Char(ch) => {
+                    // Ctrl / Super / Meta chords (Ctrl+C, Ctrl+Q, …) are app
+                    // shortcuts, not hex digits: leave them unconsumed, like
+                    // every other text field does.
+                    KeyCode::Char(ch) if !has_global_shortcut_modifier(key.modifiers) => {
                         let index =
                             byte_index_for_char(&state.hex_input.value, state.hex_input.cursor);
                         state.hex_input.value.insert(index, ch);
@@ -1228,5 +1260,21 @@ fn color_picker_validate_hex(input: &mut TextInputState) {
         input.validation_error = Some("invalid hex".to_string());
     } else {
         input.validation_error = None;
+    }
+}
+
+/// Toggle row `index` of a multi-select and keep `flipped` equal to the set
+/// of rows whose membership differs from what it was while `flipped` was
+/// still empty.
+fn multi_select_toggle(state: &mut MultiSelectState, flipped: &mut Vec<usize>, index: usize) {
+    if index >= state.len() {
+        return;
+    }
+    state.toggle(index);
+    match flipped.iter().position(|&row| row == index) {
+        Some(at) => {
+            flipped.swap_remove(at);
+        }
+        None => flipped.push(index),
     }
 }

@@ -153,6 +153,13 @@ returns `None`. Windows does not perform raw console probes. Cached values,
 environment policy and ioctl metrics remain available. No background stdin
 reader survives a successful, partial or silent query deadline.
 
+A query made before a run loop starts (`slt::detect_color_scheme()`,
+`slt::read_clipboard()`, `slt::capabilities()`) switches the terminal to raw
+mode for the duration of the query and restores the previous mode afterwards,
+so the reply is read instead of being echoed or left behind as input. Keys
+typed during the query are kept for the run loop that follows. Do not run such
+a query concurrently with a session starting on another thread.
+
 ### Focus-navigation input boundaries
 
 When a batch contains Tab/Shift+Tab, later non-navigation input is retained for

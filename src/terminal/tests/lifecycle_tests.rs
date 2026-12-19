@@ -103,16 +103,69 @@ fn review_abort_cleanup_includes_other_thread_sessions() {
     let unwind = panic_cleanup_snapshots(false);
     assert_eq!(unwind.len(), 1);
     assert!(!unwind[0].raw_mode_owned);
+    // A session is restored once: a second panic on this thread finds
+    // nothing left to restore.
+    assert!(panic_cleanup_snapshots(false).is_empty());
+    // An abort restores every session not restored yet, on any thread.
     let abort = panic_cleanup_snapshots(true);
-    assert!(abort.len() >= 2);
     assert!(
         abort
             .iter()
             .any(|snapshot| snapshot.raw_mode_owned && snapshot.report_all_keys)
     );
+    assert!(panic_cleanup_snapshots(true).is_empty());
     done_tx.send(()).unwrap();
     worker.join().unwrap();
     unregister_active_session(id);
+}
+
+/// An unwinding panic runs the panic hook, which restores the session and
+/// prints its report, and then drops the session guard. The guard used to
+/// write the whole exit sequence a second time, after the report.
+#[test]
+fn guard_does_not_repeat_the_exit_sequence_the_panic_hook_wrote() {
+    let guard = |registry_id| TerminalSessionGuard {
+        mode: TerminalSessionMode::Fullscreen,
+        mouse_mode: crate::MouseMode::Hover,
+        kitty_keyboard: true,
+        report_all_keys: false,
+        raw_mode_owned: false,
+        registry_id: Some(registry_id),
+        restored: std::sync::atomic::AtomicBool::new(false),
+        harness: false,
+    };
+    let snapshot = SessionSnapshot {
+        mode: TerminalSessionMode::Fullscreen,
+        mouse_mode: crate::MouseMode::Hover,
+        kitty_keyboard: true,
+        report_all_keys: false,
+        raw_mode_owned: false,
+    };
+
+    // No panic: the guard restores the terminal itself.
+    // Each case runs on its own thread so the unwind lookup, which is per
+    // owner thread, sees exactly one session.
+    std::thread::spawn(move || {
+        let session = guard(register_active_session(snapshot));
+        let mut out = Vec::new();
+        session.restore(&mut out, false);
+        assert!(String::from_utf8_lossy(&out).contains("\x1b[?1049l"));
+        assert!(active_session_snapshot().is_none());
+    })
+    .join()
+    .unwrap();
+
+    // Panic hook ran first: only the registry entry is left to clean up.
+    std::thread::spawn(move || {
+        let session = guard(register_active_session(snapshot));
+        assert_eq!(panic_cleanup_snapshots(false).len(), 1);
+        let mut out = Vec::new();
+        session.restore(&mut out, false);
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+        assert!(active_session_snapshot().is_none());
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -321,8 +374,9 @@ fn inline_vertical_resize_clamps_and_restores_anchor_row() {
 
 #[test]
 fn raw_mode_ownership_only_tracks_state_acquired_by_slt() {
-    assert!(raw_mode_is_acquired(false));
-    assert!(!raw_mode_is_acquired(true));
+    let mut queries = QueryRawModeState::new();
+    assert!(queries.enter_session(|| Ok(false), || Ok(())).unwrap());
+    assert!(!queries.enter_session(|| Ok(true), || Ok(())).unwrap());
 
     let inherited = SessionSnapshot {
         mode: TerminalSessionMode::Fullscreen,

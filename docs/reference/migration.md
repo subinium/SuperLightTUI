@@ -8,6 +8,54 @@ current APIs, see `docs/guide/03-patterns.md` and `docs/reference/cookbook.md`.
 
 ---
 
+## v0.26.x → v0.27.0
+
+- **More types are `#[non_exhaustive]`.** `Capabilities`, `BlitterSupport`,
+  `Blitter`, `MouseMode`, `AsyncRunError`, `DebugLayer`, `ToastLevel`,
+  `SpinnerPreset`, `PointerShape`, `GridColumn`, `TableColumn`,
+  `PaginatorStyle`, `FilePickerScanStatus`, `FilePickerScanError`,
+  `PickerMode`, `ValidateTrigger`, `HunkAction`, `HunkDecision`,
+  `DiffLayout`, `DiffLineKind`, `CanvasError`, `TaskOutcome` and `Anchor`
+  can gain variants or fields in a minor release. Add a `_` arm to a `match`
+  on any of them. `Capabilities { .. }` and `BlitterSupport { .. }` literals
+  no longer compile outside the crate; read the values `capabilities()`
+  returns instead of building them.
+- **`KeyEvent::is_char` ignores Shift.** A terminal reports `G` as
+  `Char('G')` with `SHIFT` set, so `is_char('G')` never matched before and
+  matches now. If you used `is_char` to require that Shift was *not* held,
+  compare `key.modifiers` yourself. Unmodified `KeyMap` character bindings
+  follow the same rule.
+- **Grid layout.** A short last row keeps the column widths of the rows
+  above instead of stretching its cells, and a grid with fewer children
+  than columns uses `width / cols` cells. A focusable widget placed directly
+  in a grid used to take two cells (an empty one before it); it now takes
+  one, so the cells after it move one place to the left. Snapshot tests of
+  grids change.
+- **Table multi-selection follows rows.** `TableState::multi_selected` and
+  the range anchor are remapped when sorting, filtering, `insert_row` or
+  `remove_row` rebuilds the view, so they keep pointing at the same data
+  rows. A row filtered out of the view loses its selection and does not get
+  it back when the filter is cleared.
+- **Calendar selection keeps its month.** After `prev_month` / `next_month`
+  (or the arrow keys and header arrows), `selected_date()` still returns the
+  date the user selected, and the highlight is drawn only in that month.
+  Assigning `selected_day` directly still selects that day of the displayed
+  month; use `CalendarState::set_selected_date(year, month, day)` to select
+  a date in another month.
+- **Toast queue is bounded.** `ToastState` keeps at most
+  `ToastState::MAX_MESSAGES` (64) messages and drops expired ones on every
+  push. An app that pushed toasts while the toast view was hidden used to
+  keep all of them.
+- **Variation selectors that change a cell's width are dropped.**
+  `Buffer::set_char` / `set_string` no longer append a zero-width suffix
+  (for example U+FE0F after a narrow glyph written in a separate call) when
+  it would make the previous grapheme wider or narrower than the cells
+  already reserved for it. Write the whole cluster in one call to keep the
+  emoji presentation.
+- **Image environment overrides are read per session.** `SLT_FORCE_*` and
+  `SLT_DISABLE_*` for images are read when a terminal session starts. Set
+  them before `run`; a change during a session applies from the next one.
+
 ## v0.25.x → v0.26.0
 
 - **Discarded builders warn (#479).** `ContainerStyle`, the animation

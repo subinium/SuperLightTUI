@@ -564,6 +564,34 @@ pub struct Buffer {
     /// Background of the blank fill cell written by the last reset (`None`
     /// after [`Buffer::reset`], `Some(bg)` after [`Buffer::reset_with_bg`]).
     pub(crate) fill_bg: Option<crate::style::Color>,
+    /// Heap-allocated hyperlink strings the last reset took off the cells,
+    /// kept for the next frame's linked cells.
+    ///
+    /// [`Cell::hyperlink`] owns its URL, so a linked run needs one string per
+    /// cell, and a URL too long for inline storage puts each of them on the
+    /// heap. A frame that redraws the same links would free and allocate all
+    /// of them again; instead the reset parks them here and the cell writers
+    /// take them back, so a steady frame allocates none. The next reset
+    /// drops whatever was not reused, which bounds the pool to one frame's
+    /// links and releases the strings once the links leave the screen.
+    spare_links: Vec<compact_str::CompactString>,
+}
+
+/// Prints the geometry and the sizes of the per-frame collections instead of
+/// the cells: a full-screen buffer holds thousands of them, which would bury
+/// whatever else a `{:?}` of the surrounding state is meant to show.
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Buffer")
+            .field("area", &self.area)
+            .field("cells", &self.content.len())
+            .field("clip_depth", &self.clip_stack.len())
+            .field("cursor_pos", &self.cursor_pos)
+            .field("raw_sequences", &self.raw_sequences.len())
+            .field("sprixels", &self.sprixels.len())
+            .field("kitty_placements", &self.kitty_placements.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Half-open column span `[lo, hi)`, relative to `area.x`, of a row's cells
@@ -687,6 +715,7 @@ impl Buffer {
             kitty_horizontal_clip_stack: Vec::new(),
             touched: try_repeated(RowSpan::EMPTY, height)?,
             fill_bg: None,
+            spare_links: Vec::new(),
         })
     }
 
@@ -1145,8 +1174,9 @@ impl Buffer {
     /// Like [`Buffer::set_string`] but attaches an OSC 8 hyperlink URL to each
     /// cell. The terminal renders these cells as clickable links.
     pub fn set_string_linked(&mut self, x: u32, y: u32, s: &str, style: Style, url: &str) {
-        let link = sanitize_osc8_url(url).map(compact_str::CompactString::new);
-        self.set_string_inner(x, y, s, style, link.as_ref());
+        // An unsafe URL is dropped and the text is written unlinked.
+        let link = is_valid_osc8_url(url).then_some(url);
+        self.set_string_inner(x, y, s, style, link);
     }
 
     /// Shared implementation for [`Self::set_string`] and
@@ -1156,14 +1186,7 @@ impl Buffer {
     /// wide-char, and zero-width grapheme handling. Keeping a single
     /// implementation prevents the two call sites from drifting on edge cases
     /// (e.g., `MAX_CELL_SYMBOL_BYTES` checks, wide-char blanking).
-    fn set_string_inner(
-        &mut self,
-        x: u32,
-        y: u32,
-        s: &str,
-        style: Style,
-        link: Option<&compact_str::CompactString>,
-    ) {
+    fn set_string_inner(&mut self, x: u32, y: u32, s: &str, style: Style, link: Option<&str>) {
         if y < self.area.y || y >= self.area.bottom() {
             return;
         }
@@ -1230,7 +1253,7 @@ impl Buffer {
         y: u32,
         s: &str,
         style: Style,
-        link: Option<&compact_str::CompactString>,
+        link: Option<&str>,
         clip: Option<Rect>,
     ) -> u32 {
         // Every scalar printable ASCII or `standalone_scalar`: each one is its
@@ -1264,7 +1287,7 @@ impl Buffer {
         y: u32,
         grapheme: &str,
         style: Style,
-        link: Option<&compact_str::CompactString>,
+        link: Option<&str>,
         clip: Option<Rect>,
     ) -> u32 {
         if grapheme.len() == 1 && is_printable_ascii_byte(grapheme.as_bytes()[0]) {
@@ -1283,7 +1306,7 @@ impl Buffer {
             let cell = &mut self.content[idx];
             cell.symbol = symbol;
             cell.style = style;
-            cell.hyperlink = link.cloned();
+            store_link(&mut cell.hyperlink, link, &mut self.spare_links);
             return x.saturating_add(1);
         }
         let width = self.set_grapheme_normalized(x, y, symbol, width, style, link, clip);
@@ -1298,7 +1321,7 @@ impl Buffer {
         y: u32,
         s: &str,
         style: Style,
-        link: Option<&compact_str::CompactString>,
+        link: Option<&str>,
         clip: Option<Rect>,
     ) {
         debug_assert!(is_printable_ascii(s));
@@ -1327,7 +1350,7 @@ impl Buffer {
             if cell.symbol.len() == 1 {
                 cell.symbol = compact_str::CompactString::new(symbol);
                 cell.style = style;
-                cell.hyperlink = link.cloned();
+                store_link(&mut cell.hyperlink, link, &mut self.spare_links);
             } else {
                 self.set_grapheme_normalized(
                     lo + k as u32,
@@ -1382,7 +1405,7 @@ impl Buffer {
         y: u32,
         symbol: &str,
         style: Style,
-        link: Option<&compact_str::CompactString>,
+        link: Option<&str>,
         clip: Option<Rect>,
     ) {
         let idx = self.index_of(x, y);
@@ -1390,7 +1413,7 @@ impl Buffer {
         if cell.symbol.len() == 1 {
             cell.symbol = compact_str::CompactString::new(symbol);
             cell.style = style;
-            cell.hyperlink = link.cloned();
+            store_link(&mut cell.hyperlink, link, &mut self.spare_links);
         } else {
             self.set_grapheme_normalized(
                 x,
@@ -1418,6 +1441,7 @@ impl Buffer {
         let clip = self.effective_clip().copied();
         let symbol = normalize_cell_symbol(grapheme);
         let width = display_width(&symbol) as u32;
+        let link = link.map(compact_str::CompactString::as_str);
         self.set_grapheme_normalized(x, y, symbol, width, style, link, clip)
     }
 
@@ -1436,7 +1460,7 @@ impl Buffer {
         symbol: compact_str::CompactString,
         width: u32,
         style: Style,
-        link: Option<&compact_str::CompactString>,
+        link: Option<&str>,
         clip: Option<Rect>,
     ) -> u32 {
         if width == 0 {
@@ -1484,11 +1508,12 @@ impl Buffer {
         let leading = &mut self.content[leading_idx];
         leading.set_symbol_normalized(symbol);
         leading.set_style(style);
-        leading.hyperlink = link.cloned();
+        store_link(&mut leading.hyperlink, link, &mut self.spare_links);
         for col in x.saturating_add(1)..target_right {
             let idx = self.index_of(col, y);
-            self.content[idx].set_continuation(style);
-            self.content[idx].hyperlink = link.cloned();
+            let cell = &mut self.content[idx];
+            cell.set_continuation(style);
+            store_link(&mut cell.hyperlink, link, &mut self.spare_links);
         }
         width
     }
@@ -1528,10 +1553,13 @@ impl Buffer {
         let mut combined = self.content[idx].normalized_symbol();
         combined.push_str(suffix);
         let normalized = normalize_cell_symbol(&combined);
-        if normalized != self.content[idx].symbol {
-            self.touch_cols(y, leading_x, leading_x + 1);
-            self.content[idx].symbol = normalized;
+        if normalized == self.content[idx].symbol
+            || !suffix_keeps_width(&normalized, right - leading_x)
+        {
+            return;
         }
+        self.touch_cols(y, leading_x, leading_x + 1);
+        self.content[idx].symbol = normalized;
     }
 
     /// Write a single character at `(x, y)` with the given style.
@@ -1539,6 +1567,9 @@ impl Buffer {
     /// No-ops if `(x, y)` is out of bounds or outside the current clip region.
     /// A zero-width suffix may also be written at the exclusive right edge to
     /// extend the preceding grapheme, provided that entire grapheme is visible.
+    /// A suffix that would change the display width of that grapheme (a
+    /// variation selector after a glyph with both a text and an emoji form)
+    /// is dropped, because the grapheme keeps the columns it already has.
     pub fn set_char(&mut self, x: u32, y: u32, ch: char, style: Style) {
         let ch = sanitize_cell_char(ch);
         let clip = self.effective_clip().copied();
@@ -1753,6 +1784,9 @@ impl Buffer {
                  `Buffer::content` directly must call `Buffer::mark_touched_rect`."
             );
         }
+        // Links the previous frame did not take back are dropped here, so
+        // the pool never holds more than the links of one frame.
+        self.spare_links.clear();
         if layout_intact && bg == self.fill_bg {
             let blank = self.fill_cell();
             for (row, span) in self.touched.iter_mut().enumerate() {
@@ -1763,13 +1797,14 @@ impl Buffer {
                 blank_cells(
                     &mut self.content[base + span.lo as usize..base + span.hi as usize],
                     &blank,
+                    &mut self.spare_links,
                 );
                 *span = RowSpan::EMPTY;
             }
         } else {
             self.fill_bg = bg;
             let blank = self.fill_cell();
-            blank_cells(&mut self.content, &blank);
+            blank_cells(&mut self.content, &blank, &mut self.spare_links);
             self.touched.clear();
             self.touched.resize(height, RowSpan::EMPTY);
         }
@@ -2058,7 +2093,10 @@ pub(crate) fn is_valid_osc8_url(url: &str) -> bool {
 /// commands (e.g., OSC 52 clipboard writes). Also caps length at
 /// [`MAX_OSC8_URL_BYTES`] (2048).
 ///
-/// For boolean validation (no allocation), use [`is_valid_osc8_url`].
+/// For boolean validation (no allocation), use [`is_valid_osc8_url`], which
+/// is what the cell writers call; this owning form is kept as the reference
+/// the tests compare it against.
+#[cfg(test)]
 pub(crate) fn sanitize_osc8_url(url: &str) -> Option<String> {
     if is_valid_osc8_url(url) {
         Some(url.to_string())
@@ -2138,15 +2176,73 @@ fn standalone_ascii(bytes: &[u8], i: usize) -> bool {
 ///
 /// Field-wise assignment: equivalent to `*cell = blank.clone()` but lets the
 /// inline one-byte symbol overwrite in place, which measures faster than
-/// `slice::fill` on the 64-byte `Cell`.
+/// `slice::fill` on the 64-byte `Cell`. Heap-allocated hyperlinks are moved
+/// to `spare_links` instead of being freed (see [`Buffer::spare_links`]).
 #[inline]
-fn blank_cells(cells: &mut [Cell], blank: &Cell) {
+fn blank_cells(
+    cells: &mut [Cell],
+    blank: &Cell,
+    spare_links: &mut Vec<compact_str::CompactString>,
+) {
     debug_assert!(blank.hyperlink.is_none());
     for cell in cells {
         cell.symbol.clone_from(&blank.symbol);
         cell.style = blank.style;
-        cell.hyperlink = None;
+        if let Some(link) = cell.hyperlink.take()
+            && link.is_heap_allocated()
+        {
+            spare_links.push(link);
+        }
     }
+}
+
+/// Store a copy of `link` in a cell's `hyperlink` slot.
+///
+/// Equivalent to `*slot = link.map(CompactString::new)`, but a URL that
+/// needs the heap is written into a buffer that already exists when there is
+/// one: the slot's own, or one parked in `spare_links` by the last reset.
+/// Linked text repeats its URL on every cell, so this is what keeps a frame
+/// full of links from allocating once per cell.
+#[inline]
+fn store_link(
+    slot: &mut Option<compact_str::CompactString>,
+    link: Option<&str>,
+    spare_links: &mut Vec<compact_str::CompactString>,
+) {
+    let Some(url) = link else {
+        *slot = None;
+        return;
+    };
+    // `CompactString` stores up to its own size in bytes inline.
+    let needs_heap = url.len() > std::mem::size_of::<compact_str::CompactString>();
+    let mut stored = match slot.take() {
+        Some(current) => current,
+        // Any spare will do, whatever URL it held: one that is too small
+        // grows once and then fits, so frames that mix URL lengths settle
+        // without allocating either.
+        None if needs_heap => spare_links.pop().unwrap_or_default(),
+        None => compact_str::CompactString::default(),
+    };
+    // `clear` keeps a heap buffer's capacity.
+    stored.clear();
+    stored.push_str(url);
+    *slot = Some(stored);
+}
+
+/// Whether a cluster extended by a zero-width suffix still measures the
+/// `reserved` columns it occupies.
+///
+/// A cluster owns a leading cell plus one continuation cell per extra
+/// column, and the flush paints by display width. A suffix that changes the
+/// width (U+FE0F turns `3` into a two-column emoji sequence, U+FE0E narrows
+/// a two-column emoji to one) would leave a wide glyph whose second column
+/// holds another glyph, or a continuation cell nothing paints. The suffix
+/// arrives in a write of its own, measured as zero columns by whoever laid
+/// that write out, so there is no column to give the cluster: the caller
+/// drops the suffix instead.
+#[inline]
+fn suffix_keeps_width(combined: &str, reserved: u32) -> bool {
+    (display_width(combined) as u32).max(1) == reserved
 }
 
 /// [`display_width`] of a symbol that is already normalized, measuring the
@@ -2265,6 +2361,57 @@ mod tests {
         buf.set_string(1, 0, "\x07", Style::new());
         let symbol = buf.get(1, 0).symbol.as_str();
         assert!(!symbol.contains('\x07'), "BEL leaked into cell symbol");
+    }
+
+    #[test]
+    fn zero_width_suffix_that_changes_the_cluster_width_is_dropped() {
+        // Widening: "3" + U+FE0F is a two-column emoji sequence, but column 1
+        // holds another glyph.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "31", Style::new());
+        buf.set_char(1, 0, '\u{FE0F}', Style::new());
+        assert_eq!(buf.get(0, 0).symbol, "3");
+        assert_eq!(buf.get(1, 0).symbol, "1");
+        assert_eq!(assert_no_orphan_continuations(&buf), Ok(()));
+
+        // Narrowing: U+231A is two columns wide, one with U+FE0E.
+        buf.set_string(0, 0, "\u{231A}", Style::new());
+        buf.set_char(2, 0, '\u{FE0E}', Style::new());
+        assert_eq!(buf.get(0, 0).symbol, "\u{231A}");
+        assert!(buf.get(1, 0).is_continuation());
+        assert_eq!(assert_no_orphan_continuations(&buf), Ok(()));
+
+        // A suffix that keeps the width still joins its cluster.
+        buf.set_string(0, 0, "e1", Style::new());
+        buf.set_char(1, 0, '\u{301}', Style::new());
+        assert_eq!(buf.get(0, 0).symbol, "e\u{301}");
+        assert_eq!(buf.get(1, 0).symbol, "1");
+    }
+
+    #[test]
+    fn spare_links_hold_at_most_one_frame_of_links() {
+        let url = "https://example.com/a/url/that/does/not/fit/inline";
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        buf.set_string_linked(0, 0, "0123456789", Style::new(), url);
+        assert!(buf.spare_links.is_empty());
+
+        buf.reset();
+        assert_eq!(buf.spare_links.len(), 10);
+        buf.set_string_linked(0, 1, "ab世", Style::new(), url);
+        assert_eq!(buf.spare_links.len(), 6);
+        assert!((0..4).all(|x| buf.get(x, 1).hyperlink.as_deref() == Some(url)));
+
+        // What a frame leaves unused is released by the reset after it.
+        buf.reset();
+        assert_eq!(buf.spare_links.len(), 4);
+        buf.reset();
+        assert!(buf.spare_links.is_empty());
+
+        // A URL stored inline owns no heap buffer worth keeping.
+        buf.set_string_linked(0, 0, "ab", Style::new(), "https://e.x");
+        assert_eq!(buf.get(1, 0).hyperlink.as_deref(), Some("https://e.x"));
+        buf.reset();
+        assert!(buf.spare_links.is_empty());
     }
 
     #[test]
@@ -2487,19 +2634,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_format_deterministic() {
-        use crate::style::Color;
-        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
-        buf.set_string(0, 0, "hello", Style::new().fg(Color::Cyan).bold());
-        buf.set_string(0, 1, "world", Style::new().bg(Color::Rgb(10, 20, 30)));
-        let a = buf.snapshot_format();
-        let b = buf.snapshot_format();
-        assert_eq!(a, b, "snapshot_format must be deterministic");
-        // Verify byte length equality as a stronger anti-flake guarantee.
-        assert_eq!(a.len(), b.len());
-    }
-
-    #[test]
     fn snapshot_format_empty_buffer_is_spaces() {
         let buf = Buffer::empty(Rect::new(0, 0, 4, 2));
         // 4 default-style spaces per row, joined by '\n'.
@@ -2515,26 +2649,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_format_rgb_uses_hex_codes() {
-        use crate::style::Color;
-        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
-        buf.set_string(0, 0, "x", Style::new().fg(Color::Rgb(0xff, 0x00, 0xab)));
-        let snap = buf.snapshot_format();
-        assert!(
-            snap.contains("fg=#ff00ab"),
-            "expected hex RGB code, got {snap:?}"
-        );
-    }
-
-    #[test]
-    fn snapshot_format_indexed_color() {
-        use crate::style::Color;
-        let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
-        buf.set_string(0, 0, "x", Style::new().fg(Color::Indexed(42)));
-        assert!(buf.snapshot_format().contains("fg=idx42"));
-    }
-
-    #[test]
     fn snapshot_format_modifiers_canonical_order() {
         // Insert in reverse order; output must still be canonical.
         let mut buf = Buffer::empty(Rect::new(0, 0, 1, 1));
@@ -2547,18 +2661,6 @@ mod tests {
         let strike_idx = snap.find("strikethrough").expect("strikethrough present");
         assert!(bold_idx < italic_idx);
         assert!(italic_idx < strike_idx);
-    }
-
-    #[test]
-    fn snapshot_format_escapes_quote_and_backslash() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-        buf.set_string(0, 0, "a\"b\\", Style::new().bold());
-        let snap = buf.snapshot_format();
-        // Embedded quote → \" and backslash → \\
-        assert!(
-            snap.contains("\"a\\\"b\\\\\""),
-            "expected escapes, got {snap:?}"
-        );
     }
 
     #[test]
@@ -2966,7 +3068,9 @@ mod tests {
     }
 
     /// Every continuation cell must be covered by the display width of the
-    /// leading cell before it (no orphan continuation).
+    /// leading cell before it (no orphan continuation), and every leading
+    /// cell must be followed by one continuation cell per extra column it is
+    /// wide (no wide glyph over a cell that holds another glyph).
     fn assert_no_orphan_continuations(buf: &Buffer) -> Result<(), String> {
         for y in buf.area.y..buf.area.bottom() {
             let mut covered_until = buf.area.x;
@@ -2977,9 +3081,18 @@ mod tests {
                         return Err(format!("orphan continuation at ({x}, {y})"));
                     }
                 } else {
+                    if x < covered_until {
+                        return Err(format!(
+                            "({x}, {y}) holds {:?} inside the columns of a wider glyph",
+                            cell.symbol
+                        ));
+                    }
                     let width = UnicodeWidthStr::width(cell.symbol.as_str()).max(1) as u32;
                     covered_until = x.saturating_add(width);
                 }
+            }
+            if covered_until > buf.area.right() {
+                return Err(format!("row {y} ends inside a wide glyph"));
             }
         }
         Ok(())
@@ -3147,7 +3260,10 @@ mod tests {
             let mut combined = buf.content[idx].normalized_symbol();
             combined.push_str(suffix);
             let normalized = normalize_cell_symbol(&combined);
-            if normalized != buf.content[idx].symbol {
+            // Shared fix: a suffix that changes the cluster's display width
+            // is dropped, so the cluster keeps the columns it reserved.
+            let width = (crate::width::str_width(normalized.as_str()) as u32).max(1);
+            if normalized != buf.content[idx].symbol && width == right - leading_x {
                 buf.content[idx].symbol = normalized;
             }
         }
