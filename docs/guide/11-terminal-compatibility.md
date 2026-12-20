@@ -72,10 +72,20 @@ Everything in this table is **expected** behavior, not verified on hardware.
 | Ghostty | 24-bit (`COLORTERM`, or `TERM=xterm-ghostty` / `TERM_PROGRAM=ghostty`) | Kitty graphics | Yes (confirmed by `CSI ? u`) | Receives OSC 9;4 progress |
 | WezTerm | 24-bit (`COLORTERM`, or `TERM=wezterm` / `TERM_PROGRAM=WezTerm`) | Kitty graphics (also Sixel / iTerm2 capable) | When enabled in WezTerm's config | |
 | iTerm2 | 24-bit (`COLORTERM`, or `TERM_PROGRAM=iTerm.app`) | iTerm2 inline images | Unknown: check with `demo_key_test --kitty` | Option-as-Meta setting affects Alt shortcuts; OSC 9;4 progress from 3.6 |
-| Alacritty | 24-bit (sets `COLORTERM`) | None (half-block) | Recent versions | |
+| Alacritty | 24-bit (sets `COLORTERM`) | None (half-block) | Recent versions | Kitty graphics through termimg on Linux; see below |
 | Apple Terminal.app | 256 (`TERM=xterm-256color`, no `COLORTERM`) | None (half-block) | No | |
 | Windows Terminal | 24-bit (VT-enabled console, `WT_SESSION`) | Half-block (no probing on Windows) | Not negotiated: with `kitty_keyboard(true)` it is pushed without a probe | Receives OSC 9;4 progress; see Windows notes |
 | VS Code integrated terminal | 24-bit (`COLORTERM`, or `TERM_PROGRAM=vscode`) | Half-block (not identified) | Unknown | Image support in VS Code depends on its settings; SLT does not auto-detect it |
+
+**Images in Alacritty.** Alacritty has no image protocol. On Linux, the
+third-party wrapper
+[termimg](https://github.com/thebanri/limoni/tree/main/apps/termimg) runs a
+program in a PTY, answers the Sixel and Kitty graphics queries for it, and
+draws the pictures in a window over Alacritty's on X11 or Xwayland (half
+blocks elsewhere). An SLT app started as `termimg your-app` picks the Kitty
+blitter. SLT queries only a terminal it recognizes, so when Alacritty runs
+with `TERM=xterm-256color` (its fallback when the `alacritty` terminfo is not
+installed), also set `SLT_FORCE_TERMINAL_QUERIES=1`.
 
 ## Multiplexers
 
