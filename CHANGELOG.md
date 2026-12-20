@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Docs
+
+- The terminal compatibility guide shows how to get Kitty graphics in
+  Alacritty on Linux through the third-party wrapper termimg, and when
+  `SLT_FORCE_TERMINAL_QUERIES=1` is needed with it (#500).
+
 ## [0.27.1] - 2026-12-19
 
 ### Added
