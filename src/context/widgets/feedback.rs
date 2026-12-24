@@ -238,7 +238,9 @@ impl Context {
             false
         };
 
-        let mut response = self.container().col(|ui| {
+        // The banner row is an interactive slot of its own; bubble its clicks
+        // so a click anywhere on the banner (including `[×]`) dismisses it.
+        let mut response = self.container().bubble_clicks().col(|ui| {
             ui.line(|ui| {
                 let mut icon_text = String::with_capacity(icon.len() + 2);
                 icon_text.push(' ');

@@ -106,12 +106,15 @@ fn render_code_block(ctx: &mut Context, code: &str, lang: &str, numbered: bool) 
     let pad = theme.spacing.xs();
     let highlighted = crate::syntax::highlight_code_cached(code, lang, &theme);
 
+    // Each code line is an interactive slot of its own; bubble their clicks so
+    // the response covers the whole block.
     if numbered {
         let lines: Vec<&str> = code.lines().collect();
         let gutter_w = (lines.len().max(1).ilog10() + 1) as usize;
         ctx.bordered(Border::Rounded)
             .bg(theme.surface)
             .p(pad)
+            .bubble_clicks()
             .col(|ui| {
                 if let Some(ref hl_lines) = highlighted {
                     for (i, segs) in hl_lines.iter().enumerate() {
@@ -137,6 +140,7 @@ fn render_code_block(ctx: &mut Context, code: &str, lang: &str, numbered: bool) 
         ctx.bordered(Border::Rounded)
             .bg(theme.surface)
             .p(pad)
+            .bubble_clicks()
             .col(|ui| {
                 if let Some(ref lines) = highlighted {
                     render_tree_sitter_lines(ui, lines);

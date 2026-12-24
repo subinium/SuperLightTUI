@@ -66,14 +66,15 @@ impl Context {
         let icon = if *open { "▾" } else { "▸" };
         let title_color = if focused { theme.primary } else { theme.text };
 
-        let mut response = self.container().col(|ui| {
-            ui.line(|ui| {
-                ui.text(icon).fg(title_color);
-                let mut title_text = String::with_capacity(1 + title.len());
-                title_text.push(' ');
-                title_text.push_str(title);
-                ui.text(title_text).bold().fg(title_color);
-            });
+        // The header row is the click target. A press activates only the
+        // innermost interactive slot under the pointer, so the response must
+        // come from the row itself, not from a container wrapped around it.
+        let mut response = self.line(|ui| {
+            ui.text(icon).fg(title_color);
+            let mut title_text = String::with_capacity(1 + title.len());
+            title_text.push(' ');
+            title_text.push_str(title);
+            ui.text(title_text).bold().fg(title_color);
         });
 
         if response.clicked {
@@ -230,7 +231,9 @@ impl Context {
             crate::widgets::Trend::Up => ("↑", theme.success),
             crate::widgets::Trend::Down => ("↓", theme.error),
         };
-        self.col(|ui| {
+        // The value row is an interactive slot of its own; bubble its clicks so
+        // the response covers the whole stat.
+        self.container().bubble_clicks().col(|ui| {
             ui.text(label).dim();
             ui.line(|ui| {
                 ui.text(value).bold();
