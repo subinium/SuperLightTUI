@@ -5,7 +5,7 @@ description: Build Rust TUI apps with SuperLightTUI v0.27 (immediate-mode termin
 
 # SuperLightTUI (SLT) Authoring Skill
 
-Targets SLT v0.27.1. Verify every API against `src/` before using it.
+Targets SLT v0.27.2. Verify every API against `src/` before using it.
 
 ## Two runtime rules agents get wrong
 

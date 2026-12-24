@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.27.2] - 2026-12-24
+
+### Fixed
+
+- `accordion` opens and closes on a mouse click on its header again; since
+  0.26.0 only the keyboard toggled it (#519). For the same reason, `alert`
+  (including its `[×]`), the value row of `stat_trend` and the code lines of
+  `code_block` did not report `clicked`. Thanks to @pishleback for the report.
+
 ### Docs
 
 - The terminal compatibility guide shows how to get Kitty graphics in

@@ -4252,6 +4252,88 @@ fn accordion_space_toggles_open() {
     assert!(tb.to_string().contains("visible content"));
 }
 
+// Issue #519: the header row is a nested `line()` container, so a click on
+// the header used to activate that inner slot and never reach the accordion.
+#[test]
+fn accordion_click_on_header_toggles_open_and_closed() {
+    let mut tb = TestBackend::new(40, 10);
+    let mut open = false;
+    let accordion = |tb: &mut TestBackend, open: &mut bool, events| {
+        tb.render_with_events(events, 0, 0, |ui| {
+            let _ = ui.accordion("Settings", open, |ui| {
+                ui.text("Stuff 1");
+            });
+        });
+    };
+    accordion(&mut tb, &mut open, Vec::new());
+    assert!(!open);
+
+    for (x, expected) in [(0, true), (4, false), (10, true)] {
+        accordion(
+            &mut tb,
+            &mut open,
+            slt::EventBuilder::new().click(x, 0).build(),
+        );
+        assert_eq!(open, expected, "click at column {x}");
+        assert_eq!(tb.to_string().contains("Stuff 1"), expected);
+    }
+}
+
+// Same cause as #519: the banner is drawn in a nested `line()` container.
+#[test]
+fn alert_click_anywhere_on_banner_reports_clicked() {
+    let mut tb = TestBackend::new(30, 3);
+    tb.render(|ui| {
+        let _ = ui.alert("Disk full", slt::AlertLevel::Error);
+    });
+    let close = tb.line(0).chars().position(|c| c == '×').unwrap() as u32;
+    for x in [1, 5, close] {
+        let events = slt::EventBuilder::new().click(x, 0).build();
+        let mut clicked = false;
+        tb.render_with_events(events, 0, 0, |ui| {
+            clicked = ui.alert("Disk full", slt::AlertLevel::Error).clicked;
+        });
+        assert!(clicked, "click at column {x}");
+    }
+}
+
+// Same cause as #519: the value and arrow sit in a nested `line()` container.
+#[test]
+fn stat_trend_click_on_label_and_value_reports_clicked() {
+    let mut tb = TestBackend::new(30, 3);
+    tb.render(|ui| {
+        let _ = ui.stat_trend("Rev", "$100", slt::Trend::Up);
+    });
+    for y in [0, 1] {
+        let events = slt::EventBuilder::new().click(1, y).build();
+        let mut clicked = false;
+        tb.render_with_events(events, 0, 0, |ui| {
+            clicked = ui.stat_trend("Rev", "$100", slt::Trend::Up).clicked;
+        });
+        assert!(clicked, "click at row {y}");
+    }
+}
+
+// Same cause as #519: every code line is a nested `line()` container.
+#[test]
+fn code_block_click_on_code_line_reports_clicked() {
+    for numbered in [false, true] {
+        let show = |ui: &mut slt::Context| {
+            let block = ui.code_block("let x = 1;");
+            if numbered { block.numbered() } else { block }.show()
+        };
+        let mut tb = TestBackend::new(30, 6);
+        tb.render(|ui| {
+            let _ = show(ui);
+        });
+        let row = (0..6).find(|&y| tb.line(y).contains("let x")).unwrap();
+        let events = slt::EventBuilder::new().click(5, row).build();
+        let mut clicked = false;
+        tb.render_with_events(events, 0, 0, |ui| clicked = show(ui).clicked);
+        assert!(clicked, "numbered: {numbered}");
+    }
+}
+
 #[test]
 fn badge_renders_label() {
     let mut tb = TestBackend::new(20, 3);

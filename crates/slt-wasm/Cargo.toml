@@ -1,6 +1,6 @@
 [package]
 name = "slt-wasm"
-version = "0.27.1"
+version = "0.27.2"
 edition = "2024"
 rust-version = "1.88"
 description = "WASM/browser backend for SuperLightTUI"
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/slt-wasm"
 publish = false
 
 [dependencies]
-superlighttui = { version = "0.27.1", path = "../..", default-features = false }
+superlighttui = { version = "0.27.2", path = "../..", default-features = false }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = [
     "CssStyleDeclaration",
