@@ -410,6 +410,31 @@ impl SliderOpts {
     }
 }
 
+/// Response from [`Context::gauge`](crate::Context::gauge) and
+/// [`Context::line_gauge`](crate::Context::line_gauge).
+///
+/// Wraps the row-level [`Response`] plus the rendered ratio so callers can
+/// confirm the displayed value (clamped to `0.0..=1.0`). Implements
+/// `Deref<Target = Response>` so `r.hovered` etc. work directly.
+///
+/// `ratio` is `f64` so the gauge family aligns with `animate_value`, chart
+/// APIs, and `progress_bar`.
+#[derive(Debug, Clone, Default)]
+#[must_use = "GaugeResponse contains interaction state — check .hovered or .ratio"]
+pub struct GaugeResponse {
+    /// The row-level interaction response.
+    pub response: Response,
+    /// The clamped ratio that was rendered (always `0.0..=1.0`).
+    pub ratio: f64,
+}
+
+impl std::ops::Deref for GaugeResponse {
+    type Target = Response;
+    fn deref(&self) -> &Response {
+        &self.response
+    }
+}
+
 #[cfg(test)]
 mod spinner_tests {
     use super::{SpinnerPreset, SpinnerState};
@@ -515,30 +540,5 @@ mod spinner_tests {
         let s = SpinnerState::moon();
         let n = s.frame_count() as u64;
         assert_eq!(s.frame(u64::MAX), s.frame(u64::MAX % n));
-    }
-}
-
-/// Response from [`Context::gauge`](crate::Context::gauge) and
-/// [`Context::line_gauge`](crate::Context::line_gauge).
-///
-/// Wraps the row-level [`Response`] plus the rendered ratio so callers can
-/// confirm the displayed value (clamped to `0.0..=1.0`). Implements
-/// `Deref<Target = Response>` so `r.hovered` etc. work directly.
-///
-/// `ratio` is `f64` so the gauge family aligns with `animate_value`, chart
-/// APIs, and `progress_bar`.
-#[derive(Debug, Clone, Default)]
-#[must_use = "GaugeResponse contains interaction state — check .hovered or .ratio"]
-pub struct GaugeResponse {
-    /// The row-level interaction response.
-    pub response: Response,
-    /// The clamped ratio that was rendered (always `0.0..=1.0`).
-    pub ratio: f64,
-}
-
-impl std::ops::Deref for GaugeResponse {
-    type Target = Response;
-    fn deref(&self) -> &Response {
-        &self.response
     }
 }
